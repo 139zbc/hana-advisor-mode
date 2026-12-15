@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hana-advisor-mode",
   "name": "顾问模式",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "entry": "index.js",
   "icon": "assets/icon.png",
   "minAppVersion": "1.6.69-beta",
@@ -44,8 +44,8 @@
           "replaySteps": {
             "type": "number",
             "title": "建议重放步数",
-            "description": "首次注入之后再重放几步。改写不落盘，所以需要重放。0 表示只注入一次。",
-            "default": 3
+            "description": "首次注入之后再重放几步。改写不落盘，所以重放才有意义；代价是重放的每一步都会在宿主日志里留下一条 cache_contract_violation。0 表示只注入一次（默认）。",
+            "default": 0
           },
           "maxWords": {
             "type": "number",

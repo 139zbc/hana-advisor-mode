@@ -136,7 +136,10 @@ export default defineApp(async (sdk) => {
     detectNewTurn(st, { userCount: userMessageCount(messages), length: messages.length });
     st.step += 1;
 
-    // 1) 重放上一条还没被主模型消化的建议
+    // 1) 重放上一条还没被主模型消化的建议。
+    // 默认不重放：宿主的缓存契约检查要求相邻两次请求的 messages 是纯追加，
+    // 重放会把建议重新放到尾部，让上一步尾部的建议和这一步尾部的 assistant 对不上，
+    // 每重放一步留一条 cache_contract_violation。
     let out = messages;
     if (st.pending) {
       if (messages.some(isAdvisorMessage)) {
