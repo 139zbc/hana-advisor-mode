@@ -1,0 +1,36 @@
+/**
+ * app-casual-driver-capabilities.ts — generated from shared/app-casual-driver-capabilities.ts
+ * by `node scripts/sync-app-sdk.mjs`. Do not edit by hand; edit the source
+ * and re-run the sync script instead.
+ */
+/**
+ * Capability words for the v2 App Casual Driver (`ctx.casualDriver`).
+ *
+ * `app/casual.driver.owner` is a setting-only capability (`APP_SETTING_ONLY_CAPABILITIES`):
+ * manifests cannot declare or auto-request it; users must toggle it manually in Security settings.
+ */
+export const APP_CASUAL_DRIVER_USE_CAPABILITY = "app/casual.driver.use";
+export const APP_CASUAL_DRIVER_OWNER_CAPABILITY = "app/casual.driver.owner";
+export const APP_CASUAL_DRIVER_MEMORY_READ_CAPABILITY = "app/casual.driver.memory_read";
+export const APP_CASUAL_DRIVER_MEMORY_WRITE_CAPABILITY = "app/casual.driver.memory_write";
+export const APP_CASUAL_DRIVER_TOOLS_CAPABILITY = "app/casual.driver.tools";
+export const APP_CASUAL_DRIVER_DELIVERY_PROVIDE_CAPABILITY = "app/casual.driver.delivery.provide";
+export const APP_CASUAL_DRIVER_DELIVERY_SEND_CAPABILITY = "app/casual.driver.delivery.send";
+export const APP_CASUAL_DRIVER_GRANTABLE_CAPABILITY_WORDS = Object.freeze([
+    APP_CASUAL_DRIVER_USE_CAPABILITY,
+    APP_CASUAL_DRIVER_MEMORY_READ_CAPABILITY,
+    APP_CASUAL_DRIVER_MEMORY_WRITE_CAPABILITY,
+    APP_CASUAL_DRIVER_TOOLS_CAPABILITY,
+    APP_CASUAL_DRIVER_DELIVERY_PROVIDE_CAPABILITY,
+    APP_CASUAL_DRIVER_DELIVERY_SEND_CAPABILITY,
+]);
+export const APP_CASUAL_DRIVER_ALL_CAPABILITY_WORDS = Object.freeze([
+    APP_CASUAL_DRIVER_USE_CAPABILITY,
+    APP_CASUAL_DRIVER_OWNER_CAPABILITY,
+    APP_CASUAL_DRIVER_MEMORY_READ_CAPABILITY,
+    APP_CASUAL_DRIVER_MEMORY_WRITE_CAPABILITY,
+    APP_CASUAL_DRIVER_TOOLS_CAPABILITY,
+    APP_CASUAL_DRIVER_DELIVERY_PROVIDE_CAPABILITY,
+    APP_CASUAL_DRIVER_DELIVERY_SEND_CAPABILITY,
+]);
+//# sourceMappingURL=app-casual-driver-capabilities.js.map
