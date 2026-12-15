@@ -2,18 +2,27 @@
   "manifestVersion": 2,
   "id": "hana-advisor-mode",
   "name": "顾问模式",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "entry": "index.js",
   "icon": "assets/icon.png",
   "minAppVersion": "1.6.69-beta",
-  "description": "让便宜的主模型在关键节点向更强的顾问模型问诊：按需咨询 + 每 N 步定期审阅。",
+  "description": "让便宜的主模型在关键节点向更强的顾问模型问诊：按需咨询 + 每 N 次工具执行定期审阅。",
   "capabilities": [
     "app/tools.expose-to-model",
     "app/models.infer",
-    "app/hooks.agent-pre-step",
+    "app/hooks.tools-post-execute",
     "app/sessions.read"
   ],
   "contributes": {
+    "cards": [
+      {
+        "id": "advisor-card",
+        "title": "顾问建议",
+        "description": "展示一次按需咨询返回的顾问建议（只读）。",
+        "route": "/advisor-card.html",
+        "face": { "image": "assets/advisor-cover.png" }
+      }
+    ],
     "settings": {
       "title": "顾问模式",
       "schema": {
@@ -37,15 +46,9 @@
           },
           "reviewEverySteps": {
             "type": "number",
-            "title": "审阅间隔（步）",
-            "description": "一步 = 一次模型调用。间隔别设太小，两三分钟的小任务收益很小。",
+            "title": "审阅间隔（次工具调用）",
+            "description": "每执行这么多次工具就送审一次。间隔别设太小，两三分钟的小任务收益很小。",
             "default": 10
-          },
-          "replaySteps": {
-            "type": "number",
-            "title": "建议重放步数",
-            "description": "首次注入之后再重放几步。改写不落盘，所以重放才有意义；代价是重放的每一步都会在宿主日志里留下一条 cache_contract_violation。0 表示只注入一次（默认）。",
-            "default": 0
           },
           "maxWords": {
             "type": "number",
@@ -55,7 +58,7 @@
           "timeoutMs": {
             "type": "number",
             "title": "顾问超时（毫秒）",
-            "description": "顾问慢等于主模型慢。超时后放行。",
+            "description": "顾问慢等于主模型慢。超时后放行。定期审阅在后台发起，不影响主模型这一步的耗时。",
             "default": 45000
           },
           "contextCharBudget": {
@@ -74,18 +77,10 @@
             "description": "第一条用户消息永远保留，再加上最近这么多条。",
             "default": 40
           },
-          "injectionShape": {
-            "type": "string",
-            "title": "注入消息形状",
-            "description": "定期审阅往主模型上下文里追加的消息形状。custom 隐藏不进聊天记录；user 是退回方案。",
-            "enum": ["custom", "user"],
-            "default": "custom",
-            "ui": { "enumLabels": ["custom（隐藏）", "user（退回）"] }
-          },
           "debug": {
             "type": "boolean",
-            "title": "探针日志",
-            "description": "在日志里打印 pre-step 消息形状和注入后的持久性，用来核对探针 P1 / P2。",
+            "title": "调试日志",
+            "description": "每次工具结果执行后记一行：工具名、是否追加了顾问建议。",
             "default": false
           }
         }

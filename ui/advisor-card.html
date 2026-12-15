@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>顾问建议</title>
+  <link rel="stylesheet" href="./assets/advisor-card.css">
+</head>
+<body>
+  <main id="card">
+    <header class="head">
+      <div class="title-row">
+        <h1>顾问建议</h1>
+        <span class="badge">按需咨询</span>
+      </div>
+      <button id="toggle" class="toggle" type="button" aria-expanded="true" aria-controls="body" hidden>收起</button>
+    </header>
+    <p id="startup-status" class="status" role="status">正在读取建议…</p>
+    <section id="body" class="body" hidden></section>
+    <footer id="meta" class="meta" hidden></footer>
+  </main>
+  <script>
+    window.addEventListener('error', () => {
+      var status = document.getElementById('startup-status');
+      if (status) status.textContent = '卡片加载失败：请检查应用资源或重新打开卡片。';
+    }, true);
+  </script>
+  <script type="module" src="./assets/advisor-card.js"></script>
+</body>
+</html>
