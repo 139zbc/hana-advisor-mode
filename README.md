@@ -15,6 +15,7 @@
    - `app/tools.expose-to-model`：没有它，`advisor` 工具不进模型工具列表。
    - `app/models.infer`：读模型目录、调顾问模型。
    - `app/hooks.tools-post-execute`：定期审阅。关掉后主循环不受影响，只是不会自动送审。
+   - `app/hooks.agent-before-start`：换轮归零。关掉后计数按整个会话累计，上一轮的建议仍会在追加前作废。
    - `app/sessions.read`：读取会话记录。
 4. 在会话里输入 `/advisor-models`，把某一行的 provider 和 id 原样填进 设置 → 顾问模式 的「顾问 Provider」「顾问模型 ID」。
 5. 把「介入方式」改成「按需咨询」或「定期审阅」。
@@ -38,7 +39,7 @@
 ## 斜杠命令
 
 - `/advisor-models`：列出模型目录里的 `provider / id / name`。
-- `/advisor-stats`：每个会话的工具执行次数、审阅、追加、静默、问诊、失败、跳过、丢弃、待发。
+- `/advisor-stats`：每个会话的工具执行次数、审阅、追加、静默、问诊、失败、跳过、丢弃、待发、轮次。
 
 ## 行为细节
 
@@ -63,6 +64,10 @@
 - 本 App 自己的 `advisor` 工具结果跳过：主模型经 `tool_call` 调用它时，外层工具名是 `tool_call`，`details.bridgedTool.server` 是 `hana-advisor-mode`。
 - 顾问失败、超时、读会话失败或并发已满时不留待发建议、不改工具结果，主循环照常进行；失败原因记一条 WARN。
 - 按需咨询的失败会把原因写进工具结果，让主模型知道顾问没答上。
+
+**换轮归零**。`agent/before-start` 钩子在每一轮开始时把该会话的工具执行次数清零、作废待发建议（记一次「丢弃」），并让首次提示重新生效；宿主在每次 run 起始时触发它一次，排队消息（follow-up）附着在已有 run 上，算同一轮。审阅在途时开始新一轮，审完的建议按轮次对不上，作废并记一条 WARN。没开 `app/hooks.agent-before-start` 时计数按整个会话累计，但每次追加前会读一次会话核对：审阅开始时记下当时的用户消息条数，追加前变多了，说明中间来了新的一轮，这条建议作废。核对时读会话失败按未过期处理，照常追加。
+
+**子代理会话不参与**。钩子只给 `{ sessionId, sessionPath }`，没有会话类型标志，所以按路径区分：宿主把 agent 工具的子代理写在 `agents/<agent>/subagent-sessions/` 下，workflow 子代理写在 `agents/<agent>/workflow-sessions/` 下，这两类跳过，不计数、不建状态。主会话和 session 工具的子对话都在 `agents/<agent>/sessions/` 下，照常审阅。
 
 **并发**。单 App 最多 8 个并发模型请求。定期审阅全局超过 6 个并发就跳过本次，每个会话另有自己的在途锁。
 
