@@ -18,7 +18,7 @@ App 做三件事：主模型主动问、每做满若干次工具自动看一眼�
 - `app/session.start-turn`：这条意见会再起一轮，让主模型修正或说明。
 - `app/usage.read`：看板读取宿主用量账本。不开时顾问自己的数字仍在，账本那几栏显示未授权。
 - `app/hooks.agent-pre-step`：Early 同步审阅。热补丁里 `agent/pre-request` 与 `agent/before-delivery` 两个新钩子映射到这项权限；不开时同步钩子拿不到回调。
-- `app/input.status`：等待顾问时在输入栏显示「顾问审阅中」。清单在 `contributes.ui.inputStatus` 声明了一项 `advisor-review`（静态文案「顾问待命」）：空闲时 App 用 `visible: false` 隐藏，等待时显示。钩子给的 `session.sessionId` 是 Pi 的会话 UUID，宿主只认清单里的 `sess_` id，所以按 `sessionPath` 从 `session:list` 反查并缓存；任何一步失败就静默跳过，不影响审阅。
+- `app/input.status`：等待顾问时在输入栏显示「顾问审阅中」。清单在 `contributes.ui.inputStatus` 声明了一项 `advisor-review`（静态文案「顾问待命」）：空闲时 App 用 `visible: false` 隐藏，等待时显示。钩子给的 `session.sessionId` 是 Pi 的会话 UUID，宿主对 `inputStatus.set` 只认清单里的 `sess_` id，所以按 `sessionPath` 从 `session:context` 的回包反查并缓存；任何一步失败就静默跳过，不影响审阅。
 
 十一项都在设置「安全」页的「应用能力」里，默认关闭，需要自己打开。少了对应的一项，相关动作会被宿主拒绝。用量账本未授权时页面会写明缺哪一项，不会把空数字当成零消耗。
 
