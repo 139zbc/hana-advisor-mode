@@ -1,12 +1,14 @@
 import crypto from "node:crypto";
 import { defineApp } from "./sdk/app-contract/server-client.js";
 import { askAdvisor, isAnsweredOutcome, isFailureOutcome } from "./lib/advisor.js";
-import { createConfigReader, reasonOf, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN } from "./lib/config.js";
+import { createConfigReader, effectiveHookTimeoutMs, reasonOf, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN } from "./lib/config.js";
 import {
   analyzeDeliveryBranch,
+  assistantTextOf,
   buildAdvisorPrompt,
   collectImages,
   deliveryObjectKey,
+  hashText,
   isFinalAssistantMessage,
   linearizeEntries,
   userMessageCount,
@@ -27,6 +29,17 @@ const ADVICE_ITEM_PREFIX = "advice:item:";
 const ADVICE_INDEX_KEY = "advice:index";
 const ADVICE_KEEP = 20;
 const DELIVERY_CUSTOM_TYPE = "delivery-review";
+const PATROL_CUSTOM_TYPE = "patrol-review";
+const TRUSTED_DELIVERY_CUSTOM_TYPE = `app:${APP_ID}/${DELIVERY_CUSTOM_TYPE}`;
+const TRUSTED_PATROL_CUSTOM_TYPE = `app:${APP_ID}/${PATROL_CUSTOM_TYPE}`;
+/** 等待顾问时显示在输入栏的状态 id。 */
+const WAITING_STATUS_ID = "advisor-review";
+/** 等待期间多久查一次会话是否来了用户插话。 */
+const WAITING_POLL_MS = 1000;
+/** 交付前审阅在同一次执行内最多修订几轮（与热补丁宿主计数器上限一致）。 */
+const EARLY_DELIVERY_MAX_ROUNDS = 3;
+/** 单条追加消息正文上限（宿主建议 32 KiB，这里留余量）。 */
+const ENTRY_TEXT_MAX = 30000;
 const DELIVERY_FOCUS = "主模型刚给出最终答复（投影最后一条 [助手]），请对照用户的原始需求与后续更正审阅这份交付。";
 /** 每个用户请求最多 2 次有效审阅：首次 + 有新实质工具步骤的一次修订复审。 */
 const DELIVERY_MAX_REVIEWS = 2;
@@ -128,6 +141,8 @@ export default defineApp(async (sdk) => {
   const usage = createUsageTracker();
   /** 在途顾问请求：按会话键保存请求级 AbortController，换轮时取消旧请求（不绑定已返回钩子的生命周期 signal）。 */
   const activeRequests = new Map();
+  /** 两个 Early 钩子是否都注册成功（热补丁宿主才认这两个词）。 */
+  let syncHooksReady = false;
 
   function trackRequest(sessionKey, controller) {
     if (!sessionKey) return () => {};
@@ -165,9 +180,16 @@ export default defineApp(async (sdk) => {
     return count;
   }
 
-  async function runAdvisor({ sessionKey, kind, target, cfg, systemPrompt, prompt, images = [], callToken }) {
+  async function runAdvisor({ sessionKey, kind, target, cfg, systemPrompt, prompt, images = [], callToken, signal: externalSignal }) {
     const controller = new AbortController();
     const untrack = trackRequest(sessionKey, controller);
+    const linkAbort = () => {
+      if (!controller.signal.aborted) controller.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) linkAbort();
+      else externalSignal.addEventListener("abort", linkAbort, { once: true });
+    }
     void kind;
     try {
       return await askAdvisor(sdk, {
@@ -180,6 +202,7 @@ export default defineApp(async (sdk) => {
         callToken,
       });
     } finally {
+      externalSignal?.removeEventListener?.("abort", linkAbort);
       untrack();
     }
   }
@@ -471,6 +494,7 @@ export default defineApp(async (sdk) => {
     "keepRecentMessages",
     "debug",
     "deliveryReview",
+    "syncReview",
   ];
   const NUMBER_RANGES = {
     reviewEverySteps: [1, 500],
@@ -521,6 +545,7 @@ export default defineApp(async (sdk) => {
         keepRecentMessages: cfg.keepRecentMessages,
         debug: cfg.debug,
         deliveryReview: cfg.deliveryReview,
+        syncReview: cfg.syncReview,
       },
       models,
       modelsError,
@@ -545,7 +570,7 @@ export default defineApp(async (sdk) => {
       } else if (key === "advisorThinkingLevel") {
         if (value !== "" && !THINKING_LEVELS.includes(value)) return { error: "思考档次取值非法" };
         patch.advisorThinkingLevel = value;
-      } else if (key === "debug" || key === "deliveryReview") {
+      } else if (key === "debug" || key === "deliveryReview" || key === "syncReview") {
         if (typeof value !== "boolean") return { error: `${key} 必须是布尔值` };
         patch[key] = value;
       } else {
@@ -870,6 +895,8 @@ export default defineApp(async (sdk) => {
     // 顺手对一次工具可见性（设置变更不推送，钩子是最早能感知的时机）。
     setToolWanted(cfg);
     void syncAdvisorTool();
+    // Early 同步审阅接管时，旧的后台审阅路径不再计数、不再发起。
+    if (cfg.syncReview && syncHooksReady) return undefined;
     if (cfg.mode !== "periodic") return undefined;
 
     const toolName = typeof invocation?.toolName === "string" && invocation.toolName ? invocation.toolName : "?";
@@ -1234,11 +1261,384 @@ export default defineApp(async (sdk) => {
     const cfg = await config.read();
     setToolWanted(cfg);
     void syncAdvisorTool();
+    // Early 同步审阅接管时，不再走后台交付审阅（避免与 before-delivery 重复审）。
+    if (cfg.syncReview && syncHooksReady) return undefined;
     if (!cfg.deliveryReview || cfg.mode === "off") return undefined;
 
     const st = state.for(sessionPath || sessionId);
     startDeliveryReview({ st, message: invocation.message, invocation, cfg });
     return undefined;
+  }
+
+  // ── Early 同步审阅：agent/pre-request 与 agent/before-delivery（热补丁宿主） ──
+  // 热补丁在 Pi 的 turn_end boundary 里调用这两个钩子：
+  // - 本轮有工具结果 → agent/pre-request；按审阅间隔同步等顾问，返回 append 由宿主持久追加；
+  // - 本轮无工具调用且不是 error/aborted → agent/before-delivery；有意见返回 revise，同一次执行内继续修订。
+  // 钩子回调的宿主等待上限由 HANA_APP_HOOK_TIMEOUT_MS 控制（默认 180 秒），顾问超时取配置与预算的较小值。
+
+  /** 把本次 turn_end 的 assistant 消息与工具结果补进线性消息序列（会话读取落后时用）。 */
+  function withTurnMessages(messages, invocation) {
+    const list = Array.isArray(messages) ? messages.slice() : [];
+    const results = Array.isArray(invocation?.toolResults) ? invocation.toolResults : [];
+    const lastResult = results[results.length - 1];
+    const last = list[list.length - 1];
+    const persisted =
+      results.length > 0 &&
+      last?.role === "toolResult" &&
+      (!lastResult?.toolCallId || last.toolCallId === lastResult.toolCallId);
+    if (persisted) return list;
+    const message = invocation?.message;
+    if (message && message.role === "assistant") list.push(message);
+    for (const result of results) list.push(result);
+    return list;
+  }
+
+  /** 一条要交给宿主持久追加的 custom_message 草稿；超长正文截断到宿主建议上限以内。 */
+  function reviewEntry({ customType, content, phase, round, meta = {} }) {
+    let text = String(content ?? "");
+    if (text.length > ENTRY_TEXT_MAX) {
+      text = `${text.slice(0, ENTRY_TEXT_MAX)}\n[顾问建议过长，已截断 ${text.length - ENTRY_TEXT_MAX} 字符]`;
+    }
+    return {
+      type: "custom_message",
+      customType,
+      content: text,
+      display: true,
+      details: {
+        source: { kind: "app", appId: APP_ID },
+        phase,
+        round,
+        ...meta,
+      },
+    };
+  }
+
+  /** 等待期间在输入栏显示状态；没有 app/input.status 或调用失败时静默跳过。 */
+  async function showWaitingStatus(sessionId, text) {
+    if (!sessionId || typeof sdk.inputStatus?.set !== "function") return null;
+    try {
+      await sdk.inputStatus.set({ sessionId, id: WAITING_STATUS_ID, text, visible: true });
+      return async () => {
+        try {
+          await sdk.inputStatus.remove({ sessionId, id: WAITING_STATUS_ID });
+        } catch {
+          // 清除状态失败不影响主流程。
+        }
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 等待控制：宿主 signal（停止/停用/撤权）会中止等待；等待期间每秒查一次会话，
+   * 有排队消息（用户插话）就以 steered 中止等待，迟到的顾问结果不落盘。
+   */
+  function createWaitControl(invocation, sessionRef) {
+    const controller = new AbortController();
+    const hostSignal = invocation?.signal;
+    const onHostAbort = () => {
+      if (!controller.signal.aborted) controller.abort({ outcome: "cancelled" });
+    };
+    if (hostSignal) {
+      if (hostSignal.aborted) onHostAbort();
+      else hostSignal.addEventListener("abort", onHostAbort, { once: true });
+    }
+    let timer = null;
+    let polling = false;
+    if (sessionRef?.sessionId || sessionRef?.sessionPath) {
+      timer = setInterval(async () => {
+        if (controller.signal.aborted || polling) return;
+        polling = true;
+        try {
+          const status = await sdk.sessions.context({
+            ...(sessionRef.sessionPath ? { sessionPath: sessionRef.sessionPath } : { sessionId: sessionRef.sessionId }),
+            scope: "all",
+          });
+          const queued = typeof status?.pendingMessageCount === "number" && status.pendingMessageCount > 0;
+          if (queued && !controller.signal.aborted) controller.abort({ outcome: "steered" });
+        } catch {
+          // 查询失败按没有插话处理，继续等顾问。
+        } finally {
+          polling = false;
+        }
+      }, WAITING_POLL_MS);
+      timer.unref?.();
+    }
+    return {
+      signal: controller.signal,
+      dispose() {
+        if (timer) clearInterval(timer);
+        hostSignal?.removeEventListener?.("abort", onHostAbort);
+      },
+    };
+  }
+
+  /** 同步审阅失败/取消的记账与日志（不抛异常）。 */
+  async function recordSyncFailure(st, kind, outcome, reason, startedAt, target = null) {
+    if (outcome === "timed_out") st.stats.timeouts += 1;
+    if (outcome === "cancelled" || outcome === "steered") {
+      st.stats.cancelled += 1;
+      st.stats.dropped += 1;
+    } else {
+      st.stats.errors += 1;
+    }
+    const model = target?.model ? `${target.provider}/${target.model}` : "";
+    recordAdvisorCall(
+      st,
+      kind,
+      { outcome, text: "", usage: null, usageKnown: false, elapsedMs: Date.now() - startedAt, model, error: reason },
+      outcome,
+    );
+    if (outcome === "cancelled" || outcome === "steered") {
+      await log(`hana-advisor-mode: 同步审阅已取消（${outcome}）：${reason}`);
+    } else {
+      await log(`hana-advisor-mode: 同步审阅失败，放行：${reason}`);
+    }
+  }
+
+  /** agent/pre-request：工具步骤到点后同步等顾问，建议由宿主持久追加并继续下一步。 */
+  async function handlePreRequest(invocation) {
+    if (!syncHooksReady) return undefined;
+    const sessionId = invocation?.session?.sessionId || null;
+    const sessionPath = invocation?.session?.sessionPath || null;
+    if (!sessionId && !sessionPath) return undefined;
+    if (isSubagentSession(sessionPath)) return undefined;
+
+    const cfg = await config.read();
+    setToolWanted(cfg);
+    void syncAdvisorTool();
+    if (!cfg.syncReview || cfg.mode !== "periodic") return undefined;
+
+    const results = Array.isArray(invocation?.toolResults) ? invocation.toolResults : [];
+    if (results.length === 0) return undefined;
+
+    const key = sessionPath || sessionId;
+    const st = state.for(key);
+    const before = st.toolCount;
+    const after = before + results.length;
+    st.toolCount = after;
+    const crossed = Math.floor(after / cfg.reviewEverySteps) > Math.floor(before / cfg.reviewEverySteps);
+    void store.save();
+    if (!crossed) return undefined;
+
+    if (st.reviewing) {
+      st.stats.skipped += 1;
+      void store.save();
+      return undefined;
+    }
+    if (!gate.tryAcquire()) {
+      st.stats.skipped += 1;
+      void store.save();
+      return undefined;
+    }
+
+    st.reviewing = true;
+    const startedAt = Date.now();
+    const sessionRef = { sessionId, sessionPath };
+    const wait = createWaitControl(invocation, sessionRef);
+    let clearWaiting = null;
+    try {
+      clearWaiting = await showWaitingStatus(sessionId, "顾问审阅中");
+      const target = await config.resolveModel();
+      if (target.error) {
+        await recordSyncFailure(st, "review", "model_unavailable", target.error, startedAt, target);
+        return { action: "fail", reason: target.error };
+      }
+
+      let messages;
+      try {
+        const { entries, leafId } = await readSessionEntries(invocation.session);
+        messages = withTurnMessages(linearizeEntries(entries, leafId), invocation);
+      } catch (error) {
+        await recordSyncFailure(st, "review", "unknown", `读取会话失败（${reasonOf(error)}）`, startedAt, target);
+        return { action: "fail", reason: "读取会话失败" };
+      }
+
+      const input = buildAdvisorInput(messages, { cfg, target, promptFn: patrolPrompt });
+      if (!input.projection.count) {
+        await recordSyncFailure(st, "review", "unknown", "没有可审阅的记录", startedAt, target);
+        return { action: "fail", reason: "没有可审阅的记录" };
+      }
+
+      const effectiveCfg = { ...cfg, timeoutMs: effectiveHookTimeoutMs(cfg.timeoutMs) };
+      const result = await runAdvisor({
+        sessionKey: key,
+        kind: "review",
+        target,
+        cfg: effectiveCfg,
+        systemPrompt: input.systemPrompt,
+        prompt: input.projection.text,
+        images: input.images,
+        signal: wait.signal,
+      });
+
+      if (wait.signal.aborted) {
+        const outcome = wait.signal.reason?.outcome === "steered" ? "steered" : "cancelled";
+        await recordSyncFailure(st, "review", outcome, "等待期间用户停止或插话", startedAt, target);
+        return { action: "cancel" };
+      }
+      if (!isAnsweredOutcome(result.outcome)) {
+        await recordSyncFailure(st, "review", result.outcome, failureText(result.outcome, result), startedAt, target);
+        return { action: "fail", reason: failureText(result.outcome, result) };
+      }
+
+      const outcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
+      st.stats.reviews += 1;
+      st.stats.lastAt = Date.now();
+      if (outcome === "truncated") st.stats.truncated += 1;
+      recordAdvisorCall(st, "review", result, outcome);
+      if (outcome === "no_concerns") {
+        st.stats.silent += 1;
+        return { action: "pass" };
+      }
+
+      const entry = reviewEntry({
+        customType: TRUSTED_PATROL_CUSTOM_TYPE,
+        content: buildPatrolText(result.text, { first: !st.notified, sync: true }),
+        phase: "agent/pre-request",
+        round: Number.isInteger(invocation?.round) && invocation.round >= 0 ? invocation.round : 0,
+        meta: { model: result.model, truncated: outcome === "truncated" },
+      });
+      st.notified = true;
+      st.stats.injected += 1;
+      if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request appended chars=${entry.content.length}`);
+      return { action: "append", entries: [entry] };
+    } catch (error) {
+      await recordSyncFailure(st, "review", "provider_error", reasonOf(error), startedAt, null);
+      return { action: "fail", reason: reasonOf(error) };
+    } finally {
+      wait.dispose();
+      if (clearWaiting) await clearWaiting();
+      st.reviewing = false;
+      gate.release();
+      void store.save();
+    }
+  }
+
+  /** agent/before-delivery：最终答复前同步审顾问；有实质意见就持久追加并让同一次执行继续修订。 */
+  async function handleBeforeDelivery(invocation) {
+    if (!syncHooksReady) return undefined;
+    const sessionId = invocation?.session?.sessionId || null;
+    const sessionPath = invocation?.session?.sessionPath || null;
+    if (!sessionId && !sessionPath) return undefined;
+    if (isSubagentSession(sessionPath)) return undefined;
+
+    const cfg = await config.read();
+    setToolWanted(cfg);
+    void syncAdvisorTool();
+    if (!cfg.syncReview || !cfg.deliveryReview || cfg.mode === "off") return undefined;
+
+    const message = invocation?.message;
+    if (!isFinalAssistantMessage(message)) return undefined;
+
+    const key = sessionPath || sessionId;
+    const st = state.for(key);
+    const hostRound = Number.isInteger(invocation?.round) && invocation.round >= 0 ? invocation.round : null;
+    const round = hostRound ?? st.syncDeliveryRounds;
+    if (round >= EARLY_DELIVERY_MAX_ROUNDS) {
+      if (st.syncBudgetNotified !== round) {
+        st.syncBudgetNotified = round;
+        await log(`hana-advisor-mode: 交付修订达到上限（${EARLY_DELIVERY_MAX_ROUNDS} 轮），放行结束`);
+      }
+      return { action: "pass" };
+    }
+
+    // 同一份最终答复已经审过（模型没有改就再交一次）：不再重复审，避免循环。
+    const answerHash = hashText(assistantTextOf(message));
+    if (st.syncDeliveryHash === answerHash) {
+      if (cfg.debug) await log("hana-advisor-mode debug: sync before-delivery skipped duplicate answer");
+      return { action: "pass" };
+    }
+    if (st.deliveryReviewing) return undefined;
+    if (!gate.tryAcquire()) {
+      st.stats.skipped += 1;
+      void store.save();
+      return undefined;
+    }
+
+    st.deliveryReviewing = true;
+    st.syncDeliveryHash = answerHash;
+    const startedAt = Date.now();
+    const sessionRef = { sessionId, sessionPath };
+    const wait = createWaitControl(invocation, sessionRef);
+    let clearWaiting = null;
+    try {
+      clearWaiting = await showWaitingStatus(sessionId, "顾问交付前审阅中");
+      const target = await config.resolveModel();
+      if (target.error) {
+        await recordSyncFailure(st, "delivery", "model_unavailable", target.error, startedAt, target);
+        return { action: "fail", reason: target.error };
+      }
+
+      let messages;
+      try {
+        const { entries, leafId } = await readSessionEntries(invocation.session);
+        messages = withFinalMessage(linearizeEntries(entries, leafId), message);
+      } catch (error) {
+        await recordSyncFailure(st, "delivery", "unknown", `读取会话失败（${reasonOf(error)}）`, startedAt, target);
+        return { action: "fail", reason: "读取会话失败" };
+      }
+
+      const input = buildAdvisorInput(messages, { cfg, target, focus: DELIVERY_FOCUS, promptFn: deliveryPrompt });
+      if (!input.projection.count) {
+        await recordSyncFailure(st, "delivery", "unknown", "没有可审阅的记录", startedAt, target);
+        return { action: "fail", reason: "没有可审阅的记录" };
+      }
+
+      const effectiveCfg = { ...cfg, timeoutMs: effectiveHookTimeoutMs(cfg.timeoutMs) };
+      const result = await runAdvisor({
+        sessionKey: key,
+        kind: "delivery",
+        target,
+        cfg: effectiveCfg,
+        systemPrompt: input.systemPrompt,
+        prompt: input.projection.text,
+        images: input.images,
+        signal: wait.signal,
+      });
+
+      if (wait.signal.aborted) {
+        const outcome = wait.signal.reason?.outcome === "steered" ? "steered" : "cancelled";
+        await recordSyncFailure(st, "delivery", outcome, "等待期间用户停止或插话", startedAt, target);
+        return { action: "cancel" };
+      }
+      if (!isAnsweredOutcome(result.outcome)) {
+        await recordSyncFailure(st, "delivery", result.outcome, failureText(result.outcome, result), startedAt, target);
+        return { action: "fail", reason: failureText(result.outcome, result) };
+      }
+
+      const outcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
+      st.stats.deliveries += 1;
+      st.stats.lastAt = Date.now();
+      if (outcome === "truncated") st.stats.truncated += 1;
+      recordAdvisorCall(st, "delivery", result, outcome);
+      if (outcome === "no_concerns") {
+        st.stats.silent += 1;
+        return { action: "pass" };
+      }
+
+      st.stats.delivered += 1;
+      if (hostRound === null) st.syncDeliveryRounds = round + 1;
+      const entry = reviewEntry({
+        customType: TRUSTED_DELIVERY_CUSTOM_TYPE,
+        content: buildDeliveryText(result.text),
+        phase: "agent/before-delivery",
+        round,
+        meta: { model: result.model, truncated: outcome === "truncated" },
+      });
+      if (cfg.debug) await log(`hana-advisor-mode debug: sync before-delivery revise round=${round} chars=${entry.content.length}`);
+      return { action: "revise", entries: [entry] };
+    } catch (error) {
+      await recordSyncFailure(st, "delivery", "provider_error", reasonOf(error), startedAt, null);
+      return { action: "fail", reason: reasonOf(error) };
+    } finally {
+      wait.dispose();
+      if (clearWaiting) await clearWaiting();
+      st.deliveryReviewing = false;
+      gate.release();
+      void store.save();
+    }
   }
 
   // ── 换轮归零：新一轮开始时计数清零、待发建议作废 ───────────────────
@@ -1278,6 +1678,13 @@ export default defineApp(async (sdk) => {
   } catch (error) {
     await log(`hana-advisor-mode: 交付前审阅不可用（钩子注册失败）：${reasonOf(error)}`);
   }
+  try {
+    await sdk.hooks.onDecision("agent/pre-request", handlePreRequest);
+    await sdk.hooks.onDecision("agent/before-delivery", handleBeforeDelivery);
+    syncHooksReady = true;
+  } catch (error) {
+    await log(`hana-advisor-mode: 同步审阅钩子不可用（注册失败），同步审阅退回后台方式：${reasonOf(error)}`);
+  }
 
   // ── 斜杠命令 ─────────────────────────────────────────────────────
   try {
@@ -1308,7 +1715,7 @@ export default defineApp(async (sdk) => {
       handler: async () => {
         const cfg = await config.read();
         const rows = state.snapshot();
-        const head = `介入方式：${cfg.mode}；advisor 工具：${toolVisible ? "对主模型可见" : "对主模型隐藏"}；顾问模型：${cfg.advisorProvider || "未填"} / ${cfg.advisorModel || "未填"}`;
+        const head = `介入方式：${cfg.mode}；advisor 工具：${toolVisible ? "对主模型可见" : "对主模型隐藏"}；同步审阅：${cfg.syncReview ? (syncHooksReady ? "开（钩子可用）" : "开（钩子不可用，走后台）") : "关"}；顾问模型：${cfg.advisorProvider || "未填"} / ${cfg.advisorModel || "未填"}`;
         if (!rows.length) return `${head}\n还没有记录到任何会话。`;
         const lines = rows.map((row) => {
           const s = row.stats;

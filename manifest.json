@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hana-advisor-mode",
   "name": "顾问模式",
-  "version": "0.11.2",
+  "version": "0.12.0-early.1",
   "entry": "index.js",
   "icon": "assets/icon.png",
   "minAppVersion": "1.6.69-beta",
@@ -13,6 +13,8 @@
     "app/hooks.tools-post-execute",
     "app/hooks.agent-before-start",
     "app/hooks.messages-post-assistant",
+    "app/hooks.agent-pre-step",
+    "app/input.status",
     "app/sessions.read",
     "app/sessions.manage",
     "app/session.start-turn",
@@ -116,6 +118,12 @@
             "type": "boolean",
             "title": "交付前审阅",
             "description": "主模型给出最终答复（没有工具调用的消息）时，后台请顾问对照用户原始需求与后续更正审阅一次；有实质意见就以顾问消息发回会话，由主模型修正或说明。每个用户请求最多 2 次有效审阅（首次 + 有新的实质工具步骤的修订复审），同一对象技术失败最多一次有界重试。需要 app/hooks.messages-post-assistant、app/sessions.manage、app/session.start-turn 三项授权；介入方式为「关闭」时不生效。",
+            "default": false
+          },
+          "syncReview": {
+            "type": "boolean",
+            "title": "同步审阅（Early）",
+            "description": "Early 分支实验项：打开后，定期审阅改用 agent/pre-request 在下一步模型请求前同步等待顾问，建议由宿主持久追加进会话；交付前审阅改用 agent/before-delivery 在同一次执行内追加意见并继续修订（宿主最多 3 轮）。需要 app/hooks.agent-pre-step 授权（热补丁里两个新钩子映射到它）；旧宿主不支持时自动退回后台审阅。等待期间用输入栏状态提示（需要 app/input.status）。",
             "default": false
           }
         }

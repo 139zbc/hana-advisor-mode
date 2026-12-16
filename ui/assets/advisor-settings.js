@@ -310,6 +310,7 @@ function renderAll() {
   }
   $("debug").checked = cfg.debug === true;
   $("deliveryReview").checked = cfg.deliveryReview === true;
+  $("syncReview").checked = cfg.syncReview === true;
 
   // 提示
   const hints = [];
@@ -418,6 +419,7 @@ function bind() {
   }
   $("debug").addEventListener("change", () => queueSave({ debug: $("debug").checked }));
   $("deliveryReview").addEventListener("change", () => queueSave({ deliveryReview: $("deliveryReview").checked }));
+  $("syncReview").addEventListener("change", () => queueSave({ syncReview: $("syncReview").checked }));
 }
 
 const THEME_STYLE_ATTR = "data-hana-theme-style";
