@@ -1319,6 +1319,7 @@ export default defineApp(async (sdk) => {
   // 所以按 sessionPath 从 session:list 反查 sess_ id 并缓存。
   const hostSessionIdByPath = new Map();
   let statusListWarned = false;
+  let statusSetWarned = false;
 
   function pathKeyOf(sessionPath) {
     return typeof sessionPath === "string" && sessionPath ? sessionPath.replace(/\//g, "\\").toLowerCase() : "";
@@ -1368,7 +1369,11 @@ export default defineApp(async (sdk) => {
         visible,
       });
       return true;
-    } catch {
+    } catch (error) {
+      if (!statusSetWarned) {
+        statusSetWarned = true;
+        await log(`hana-advisor-mode: 输入栏状态设置失败（${visible ? "显示" : "隐藏"}）：${reasonOf(error)}`);
+      }
       return false;
     }
   }
@@ -1808,14 +1813,20 @@ export default defineApp(async (sdk) => {
     void (async () => {
       const sessions = await loadHostSessionIds();
       if (typeof sdk.inputStatus?.set !== "function") return;
+      let hidden = 0;
+      let failed = 0;
+      let lastError = "";
       for (const entry of sessions) {
         if (typeof entry?.sessionId !== "string" || !entry.sessionId) continue;
         try {
           await sdk.inputStatus.set({ sessionId: entry.sessionId, id: WAITING_STATUS_ID, visible: false });
-        } catch {
-          // 会话所属 Agent 未启用本 App 时宿主会拒；逐条跳过。
+          hidden += 1;
+        } catch (error) {
+          failed += 1;
+          lastError = reasonOf(error);
         }
       }
+      await note(`hana-advisor-mode: 输入栏状态初始化：会话 ${sessions.length}，隐藏 ${hidden}，失败 ${failed}${lastError ? `（${lastError}）` : ""}`);
     })();
   }, 2000);
   hideTimer.unref?.();
