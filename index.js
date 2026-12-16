@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
 import { defineApp } from "./sdk/app-contract/server-client.js";
 import { askAdvisor } from "./lib/advisor.js";
-import { createConfigReader, reasonOf } from "./lib/config.js";
-import { buildAdvisorPrompt, linearizeEntries, userMessageCount } from "./lib/context.js";
-import { acceptancePrompt, buildPatrolText, isSilent, patrolPrompt } from "./lib/prompts.js";
-import { createConcurrencyGate, createSessionState, startTurn } from "./lib/state.js";
+import { createConfigReader, reasonOf, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN } from "./lib/config.js";
+import { buildAdvisorPrompt, isFinalAssistantMessage, linearizeEntries, userMessageCount, withFinalMessage } from "./lib/context.js";
+import { acceptancePrompt, buildDeliveryText, buildPatrolText, deliveryPrompt, isSilent, patrolPrompt } from "./lib/prompts.js";
+import { buildCostSnapshot, createUsageTracker, formatCostSummary, RECENT_SESSIONS, summarizeLedger } from "./lib/cost.js";
+import { createConcurrencyGate, createSessionState, recordSessionAdvisorUsage, startTurn } from "./lib/state.js";
+import { createStatsStore } from "./lib/stats-store.js";
 
 export const name = "hana-advisor-mode";
 
@@ -15,6 +17,16 @@ const ADVICE_LATEST_KEY = "advice:latest";
 const ADVICE_ITEM_PREFIX = "advice:item:";
 const ADVICE_INDEX_KEY = "advice:index";
 const ADVICE_KEEP = 20;
+const DELIVERY_CUSTOM_TYPE = "delivery-review";
+const DELIVERY_FOCUS = "主模型刚给出最终答复（投影最后一条 [助手]），请对照原始需求审阅这份交付。";
+/** advisor 工具可见性对账间隔：设置变更不推送，轮询发现（按需咨询注册，其余模式不注册）。 */
+const TOOL_SYNC_INTERVAL_MS = 5000;
+/** 成本看板：给看板页的快照键（storage.global）、账本每次读多少条、多久重读一次。 */
+const COST_SNAPSHOT_KEY = "cost:snapshot";
+const LEDGER_LIMIT = 500;
+const LEDGER_TTL_MS = 60_000;
+/** 总线处理器还没挂上的暂时失败最多容忍几次（每 5 秒一次），过了才当错误显示。 */
+const TRANSIENT_RETRIES = 3;
 const adviceSessionKey = (sessionId) => `advice:session:${sessionId}`;
 const adviceRoute = (id) => `${CARD_ROUTE}?advice=${encodeURIComponent(id)}`;
 
@@ -81,6 +93,7 @@ export default defineApp(async (sdk) => {
   const config = createConfigReader(sdk);
   const state = createSessionState();
   const gate = createConcurrencyGate(6);
+  const usage = createUsageTracker();
 
   async function log(message) {
     try {
@@ -89,6 +102,19 @@ export default defineApp(async (sdk) => {
       // 日志失败不影响主流程。
     }
   }
+
+  async function note(message) {
+    try {
+      await sdk.logger.info(message);
+    } catch {
+      // 日志失败不影响主流程。
+    }
+  }
+
+  // 统计持久化：启动时从存储恢复，状态变了之后调一次 store.save()，写回在后台做。
+  const store = createStatsStore({ storage: sdk.storage.global, state, usage, log });
+  const restored = await store.load();
+  if (restored) await note(`hana-advisor-mode: 已从存储恢复 ${restored} 个会话的统计`);
 
   /**
    * 保存一次建议的快照，返回卡片路线（带 advice=<id>）与记录 id；任何一步失败返回 null。
@@ -118,71 +144,362 @@ export default defineApp(async (sdk) => {
   }
 
   // ── 按需咨询：主模型自己在四个路口调用 ──────────────────────────────
-  await sdk.tools.register({
-    name: "advisor",
-    description: TOOL_DESCRIPTION,
-    parameters: {
-      type: "object",
-      properties: {
-        focus: { type: "string", description: "你希望顾问重点看什么，一两句话。可省略。" },
+  // 工具可见性：只有介入方式为「按需咨询」时注册 advisor 工具（主模型可见可调）；定期审阅与关闭时不注册。
+  // 宿主在延后目录（catalog）模式下没有按会话隐藏单个 App 工具的手段（session:set-active-tools 只改直接
+  // 工具名单，advisor 是目录行，名字不在活跃名单里），所以走动态注册 / 注销；注册表是全宿主共享的。
+  // 设置变更不会推给 App，靠定时对账（TOOL_SYNC_INTERVAL_MS）和各钩子里的对账发现。
+  function advisorToolSpec() {
+    return {
+      name: "advisor",
+      description: TOOL_DESCRIPTION,
+      parameters: {
+        type: "object",
+        properties: {
+          focus: { type: "string", description: "你希望顾问重点看什么，一两句话。可省略。" },
+        },
       },
-    },
-    sessionPermission: { readOnly: true },
-    execute: async (args) => {
-      const cfg = await config.read();
-      if (cfg.mode === "off") {
-        return textResult(`顾问模式已关闭（设置 → 顾问模式 → 介入方式）。${KEEP_GOING}`);
-      }
+      sessionPermission: { readOnly: true },
+      execute: async (args) => {
+        const cfg = await config.read();
+        if (cfg.mode === "off") {
+          return textResult(`顾问模式已关闭（设置 → 顾问模式 → 介入方式）。${KEEP_GOING}`);
+        }
 
-      const sessionId = args?.context?.sessionId || null;
-      const sessionPath = args?.context?.sessionPath || null;
-      if (!sessionId && !sessionPath) {
-        return textResult(`顾问暂不可用：无法定位会话。${KEEP_GOING}`);
-      }
+        const sessionId = args?.context?.sessionId || null;
+        const sessionPath = args?.context?.sessionPath || null;
+        if (!sessionId && !sessionPath) {
+          return textResult(`顾问暂不可用：无法定位会话。${KEEP_GOING}`);
+        }
 
-      const target = await config.resolveModel();
-      if (target.error) {
-        return textResult(`顾问暂不可用：${target.error}。${KEEP_GOING}`, { error: target.error });
-      }
+        const target = await config.resolveModel();
+        if (target.error) {
+          return textResult(`顾问暂不可用：${target.error}。${KEEP_GOING}`, { error: target.error });
+        }
 
-      let projection;
-      try {
-        const ref = sessionId ? { sessionId } : { sessionPath };
-        const { entries, leafId } = await sdk.sessions.entries({ ...ref, scope: "all" });
-        projection = buildAdvisorPrompt(linearizeEntries(entries, leafId), { ...cfg, focus: args?.focus });
-      } catch (error) {
-        const reason = `读取会话失败（${reasonOf(error)}）`;
-        return textResult(`顾问暂不可用：${reason}。${KEEP_GOING}`, { error: reason });
-      }
-      if (!projection.count) {
-        return textResult(`顾问暂不可用：会话里还没有可审阅的记录。${KEEP_GOING}`);
-      }
+        let projection;
+        try {
+          const ref = sessionId ? { sessionId } : { sessionPath };
+          const { entries, leafId } = await sdk.sessions.entries({ ...ref, scope: "all" });
+          projection = buildAdvisorPrompt(linearizeEntries(entries, leafId), { ...cfg, focus: args?.focus });
+        } catch (error) {
+          const reason = `读取会话失败（${reasonOf(error)}）`;
+          return textResult(`顾问暂不可用：${reason}。${KEEP_GOING}`, { error: reason });
+        }
+        if (!projection.count) {
+          return textResult(`顾问暂不可用：会话里还没有可审阅的记录。${KEEP_GOING}`);
+        }
 
-      try {
-        const result = await askAdvisor(sdk, {
-          cfg,
-          model: target,
-          systemPrompt: acceptancePrompt(cfg.maxWords),
-          prompt: projection.text,
+        try {
+          const result = await askAdvisor(sdk, {
+            cfg,
+            model: target,
+            systemPrompt: acceptancePrompt(cfg.maxWords),
+            prompt: projection.text,
+          });
+          const consultState = state.for(sessionPath || sessionId);
+          consultState.stats.consults += 1;
+          consultState.stats.lastAt = Date.now();
+          recordAdvisorCall(consultState, "consult", result);
+          const saved = await rememberAdvice({ sessionId, text: result.text, model: result.model });
+          return textResult(`[顾问建议]\n${result.text}`, {
+            model: result.model,
+            usage: result.usage,
+            elapsedMs: result.elapsedMs,
+            messages: projection.count,
+            dropped: projection.dropped,
+            ...(saved ? { card: { route: saved.route, title: CARD_TITLE } } : {}),
+          });
+        } catch (error) {
+          // 失败要可见，但不能把主模型卡在这里。
+          const reason = reasonOf(error);
+          await log(`hana-advisor-mode: 按需咨询失败：${reason}`);
+          return textResult(`顾问暂不可用：${reason}。${KEEP_GOING}`, { error: reason });
+        }
+      },
+    };
+  }
+
+  let toolVisible = false;
+  let toolWanted = false;
+  let toolReceipt = null;
+  let toolSyncing = false;
+
+  /** 把工具注册状态对到 toolWanted；并发调用只跑一份，后到的靠已运行的那份循环收敛。 */
+  async function syncAdvisorTool() {
+    if (toolSyncing) return;
+    toolSyncing = true;
+    try {
+      while (toolWanted !== toolVisible) {
+        const desired = toolWanted;
+        if (desired) {
+          const receipt = await sdk.tools.register(advisorToolSpec());
+          toolReceipt = receipt;
+          toolVisible = true;
+        } else {
+          const receipt = toolReceipt;
+          if (receipt && typeof receipt.disposeAsync === "function") await receipt.disposeAsync();
+          toolReceipt = null;
+          toolVisible = false;
+        }
+        await note(
+          desired
+            ? "hana-advisor-mode: 按需咨询模式，advisor 工具对主模型可见"
+            : "hana-advisor-mode: 非按需咨询模式，advisor 工具已对主模型隐藏",
+        );
+      }
+    } catch (error) {
+      // 注册或注销失败时保持当前状态，下一次对账再试。
+      await log(`hana-advisor-mode: 切换 advisor 工具可见性失败：${reasonOf(error)}`);
+    } finally {
+      toolSyncing = false;
+    }
+  }
+
+  function setToolWanted(cfg) {
+    toolWanted = cfg?.mode === "ondemand";
+  }
+
+  /** 重读设置（跳过缓存）后对一次工具可见性。 */
+  async function reconcileAdvisorTool() {
+    setToolWanted(await config.read({ fresh: true }));
+    await syncAdvisorTool();
+  }
+
+  // 启动时先对一次（此时应用设置表可能还没登记，读到默认值按需咨询；之后定时对账与钩子会纠正）。
+  await reconcileAdvisorTool();
+  await note(`hana-advisor-mode: advisor 工具${toolVisible ? "对主模型可见" : "对主模型隐藏"}`);
+
+  // ── 自定义设置页的后端（sdk.routes）：读/写本 App 的设置块 ─────────────
+  // 设置页页面（ui/settings.html）用 hana.api.fetch 调这两个接口；改一个字段就立即存活并刷新缓存。
+  const SETTING_KEYS = [
+    "mode",
+    "advisorProvider",
+    "advisorModel",
+    "advisorThinkingLevel",
+    "reviewEverySteps",
+    "maxWords",
+    "timeoutSec",
+    "contextCharBudget",
+    "toolResultMaxChars",
+    "keepRecentMessages",
+    "debug",
+    "deliveryReview",
+  ];
+  const NUMBER_RANGES = {
+    reviewEverySteps: [1, 500],
+    maxWords: [50, 2000],
+    timeoutSec: [TIMEOUT_SEC_MIN, TIMEOUT_SEC_MAX],
+    contextCharBudget: [2000, 400000],
+    toolResultMaxChars: [200, 50000],
+    keepRecentMessages: [5, 500],
+  };
+
+  /** 模型目录里能安全给设置页看的字段（不带凭据/秘密）。 */
+  function publicModel(model) {
+    const levels = Array.isArray(model.thinkingLevels) ? model.thinkingLevels.filter((v) => typeof v === "string") : [];
+    return {
+      provider: String(model.provider ?? ""),
+      id: String(model.id ?? ""),
+      name: typeof model.name === "string" ? model.name : "",
+      isCurrent: model.isCurrent === true,
+      reasoning: model.reasoning === true,
+      thinkingLevels: levels,
+      defaultThinkingLevel: typeof model.defaultThinkingLevel === "string" ? model.defaultThinkingLevel : "",
+      contextWindow: typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow) ? model.contextWindow : null,
+    };
+  }
+
+  async function settingsState() {
+    const cfg = await config.read({ fresh: true });
+    let models = [];
+    let modelsError = null;
+    try {
+      models = (await config.listModels()).map(publicModel).filter((model) => model.provider && model.id);
+    } catch (error) {
+      modelsError = reasonOf(error);
+    }
+    return {
+      config: {
+        mode: cfg.mode,
+        advisorProvider: cfg.advisorProvider,
+        advisorModel: cfg.advisorModel,
+        advisorThinkingLevel: cfg.advisorThinkingLevel,
+        reviewEverySteps: cfg.reviewEverySteps,
+        maxWords: cfg.maxWords,
+        timeoutSec: cfg.timeoutSec,
+        contextCharBudget: cfg.contextCharBudget,
+        toolResultMaxChars: cfg.toolResultMaxChars,
+        keepRecentMessages: cfg.keepRecentMessages,
+        debug: cfg.debug,
+        deliveryReview: cfg.deliveryReview,
+      },
+      models,
+      modelsError,
+      thinkingLevels: THINKING_LEVELS,
+      toolVisible,
+    };
+  }
+
+  /** 把设置页发来的片段收敛成可写入的 patch；任何非法值整单拒绝。 */
+  function sanitizeSettingPatch(input) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return { error: "请求体必须是对象" };
+    const patch = {};
+    for (const key of SETTING_KEYS) {
+      if (!(key in input)) continue;
+      const value = input[key];
+      if (key === "mode") {
+        if (!["off", "ondemand", "periodic"].includes(value)) return { error: "介入方式取值非法" };
+        patch.mode = value;
+      } else if (key === "advisorProvider" || key === "advisorModel") {
+        if (typeof value !== "string") return { error: `${key} 必须是字符串` };
+        patch[key] = value.trim().slice(0, 300);
+      } else if (key === "advisorThinkingLevel") {
+        if (value !== "" && !THINKING_LEVELS.includes(value)) return { error: "思考档次取值非法" };
+        patch.advisorThinkingLevel = value;
+      } else if (key === "debug" || key === "deliveryReview") {
+        if (typeof value !== "boolean") return { error: `${key} 必须是布尔值` };
+        patch[key] = value;
+      } else {
+        const [min, max] = NUMBER_RANGES[key];
+        const parsed = typeof value === "number" ? value : Number.parseFloat(String(value ?? ""));
+        if (!Number.isFinite(parsed)) return { error: `${key} 必须是数字` };
+        patch[key] = Math.min(max, Math.max(min, Math.round(parsed)));
+      }
+    }
+    return { patch };
+  }
+
+  /** 写入设置并立即让本进程的新鲜读与工具可见性生效。 */
+  async function applySettingPatch(patch) {
+    await sdk.config.setMany(patch);
+    await config.read({ fresh: true });
+    await reconcileAdvisorTool();
+  }
+
+  if (typeof sdk.routes?.register === "function") {
+    try {
+      await sdk.routes.register((app) => {
+        app.get("/settings", async (c) => c.json(await settingsState()));
+        app.post("/settings", async (c) => {
+          let body;
+          try {
+            body = await c.req.json();
+          } catch {
+            return c.json({ error: "请求体不是合法 JSON" }, 400);
+          }
+          const result = sanitizeSettingPatch(body);
+          if (result.error) return c.json({ error: result.error }, 400);
+          try {
+            await applySettingPatch(result.patch);
+          } catch (error) {
+            await log(`hana-advisor-mode: 设置页保存失败：${reasonOf(error)}`);
+            return c.json({ error: `保存失败：${reasonOf(error)}` }, 500);
+          }
+          return c.json({ ...(await settingsState()), saved: Object.keys(result.patch) });
         });
-        state.for(sessionPath || sessionId).stats.consults += 1;
-        const saved = await rememberAdvice({ sessionId, text: result.text, model: result.model });
-        return textResult(`[顾问建议]\n${result.text}`, {
-          model: result.model,
-          usage: result.usage,
-          elapsedMs: result.elapsedMs,
-          messages: projection.count,
-          dropped: projection.dropped,
-          ...(saved ? { card: { route: saved.route, title: CARD_TITLE } } : {}),
-        });
-      } catch (error) {
-        // 失败要可见，但不能把主模型卡在这里。
-        const reason = reasonOf(error);
-        await log(`hana-advisor-mode: 按需咨询失败：${reason}`);
-        return textResult(`顾问暂不可用：${reason}。${KEEP_GOING}`, { error: reason });
+      });
+    } catch (error) {
+      await log(`hana-advisor-mode: 设置页接口不可用（路由注册失败）：${reasonOf(error)}`);
+    }
+  }
+
+  // ── 成本看板：顾问用量本地累计 + 宿主用量账本里最近 5 个会话的对比 ──────────
+  // 账本里读不到「哪个 App 花的」（usage:list 投影剥掉了 pluginId），所以顾问用量在本地记；
+  // 主模型 / 宿主辅助 / 子代理的 token 从账本按会话路径聚合。
+  let ledgerState = { status: "idle", error: null, fetchedAt: 0, sessions: {}, limit: LEDGER_LIMIT };
+  let ledgerRefreshing = false;
+  let ledgerTransientFailures = 0;
+  let snapshotFailing = false;
+
+  /** 记一次成功拿到返回的顾问调用：进全局用量、进会话的顾问用量、落盘并刷新看板快照。 */
+  function recordAdvisorCall(st, kind, result, outcome = "ok") {
+    usage.record({ kind, model: result?.model || "", usage: result?.usage, elapsedMs: result?.elapsedMs, outcome });
+    recordSessionAdvisorUsage(st, result?.usage, result?.elapsedMs);
+    void store.save();
+    void publishCostSnapshot();
+    // 账本还没拉过（启动时没有会话，或上次被拒后没重试）：趁这次调用把对比数字补上。
+    if (ledgerState.status === "idle") void refreshLedger({ force: true });
+  }
+
+  async function publishCostSnapshot() {
+    try {
+      const snapshot = buildCostSnapshot({ usage: usage.snapshot(), rows: state.snapshot(), ledger: ledgerState });
+      await sdk.storage.global.set(COST_SNAPSHOT_KEY, snapshot);
+      snapshotFailing = false;
+    } catch (error) {
+      if (!snapshotFailing) {
+        snapshotFailing = true;
+        await log(`hana-advisor-mode: 写入成本快照失败：${reasonOf(error)}`);
       }
-    },
-  });
+    }
+  }
+
+  function isUsagePermissionError(error) {
+    const text = `${error?.code || ""} ${error?.message || String(error ?? "")}`;
+    return /APP_CAPABILITY_DENIED|not authorized to call usage:list|app\/usage\.read/.test(text);
+  }
+
+  /** 宿主刚重启、总线处理器还没挂上时的暂时失败（实测：App 比 server listening 早几百毫秒启动）。 */
+  function isTransientBusError(error) {
+    const text = `${error?.code || ""} ${error?.message || String(error ?? "")}`;
+    return /No handler registered|NO_HANDLER|not ready|starting/i.test(text);
+  }
+
+  /**
+   * 按会话路径去账本拉最近 LEDGER_LIMIT 条用量，归成主模型 / 宿主辅助 / 子代理 / 其他。
+   * 默认 60 秒一次（定时对账里顺手调），force 时立刻重读；未授权时不再自动重试，等 /advisor_cost 或重启。
+   * 暂时失败（总线处理器还没挂上）不写错误快照，下一次 5 秒对账重试；连续失败 TRANSIENT_RETRIES 次才当错误。
+   */
+  async function refreshLedger({ force = false } = {}) {
+    if (ledgerRefreshing) return;
+    const now = Date.now();
+    if (!force && ledgerState.fetchedAt && now - ledgerState.fetchedAt < LEDGER_TTL_MS) return;
+    if (!force && ledgerState.status === "denied") return;
+    const rows = state.snapshot().slice(-RECENT_SESSIONS).reverse();
+    if (!rows.length) {
+      ledgerState = { status: "idle", error: null, fetchedAt: now, sessions: {}, limit: LEDGER_LIMIT };
+      return;
+    }
+    ledgerRefreshing = true;
+    const next = { status: "ok", error: null, fetchedAt: now, sessions: {}, limit: LEDGER_LIMIT };
+    let transient = false;
+    try {
+      for (const row of rows) {
+        try {
+          const result = await sdk.usage.list({ sessionPath: row.sessionId, limit: LEDGER_LIMIT });
+          const entries = Array.isArray(result?.entries) ? result.entries : [];
+          next.sessions[row.sessionId] = { ...summarizeLedger(entries), truncated: entries.length >= LEDGER_LIMIT };
+        } catch (error) {
+          next.sessions[row.sessionId] = { error: reasonOf(error) };
+          if (isUsagePermissionError(error)) {
+            next.status = "denied";
+            next.error = reasonOf(error);
+            break;
+          }
+          if (isTransientBusError(error)) transient = true;
+          next.status = "error";
+          next.error = next.error || reasonOf(error);
+        }
+      }
+    } finally {
+      ledgerRefreshing = false;
+    }
+    if (next.status === "error" && transient) {
+      ledgerTransientFailures += 1;
+      if (ledgerTransientFailures < TRANSIENT_RETRIES) {
+        // 不发布错误快照，也不更新 fetchedAt：下一次 5 秒对账马上再试。
+        if (!ledgerState.fetchedAt) ledgerState = { ...ledgerState, status: "idle" };
+        return;
+      }
+    } else {
+      ledgerTransientFailures = 0;
+    }
+    ledgerState = next;
+    await publishCostSnapshot();
+  }
+
+  await publishCostSnapshot();
+  void refreshLedger({ force: true });
 
   /**
    * 读会话条目。钩子给的 session.sessionId 是 Pi 的会话 id（会话文件头里的 UUID），
@@ -245,8 +562,10 @@ export default defineApp(async (sdk) => {
         });
         st.stats.reviews += 1;
         st.stats.lastAt = Date.now();
+        const silent = isSilent(result.text);
+        recordAdvisorCall(st, "review", result, silent ? "silent" : "ok");
 
-        if (isSilent(result.text)) {
+        if (silent) {
           st.stats.silent += 1;
           return;
         }
@@ -267,6 +586,7 @@ export default defineApp(async (sdk) => {
       } finally {
         st.reviewing = false;
         gate.release();
+        void store.save();
       }
     })();
     // sessionKey 目前用不到；保留参数位，方便以后按会话取消。
@@ -303,6 +623,9 @@ export default defineApp(async (sdk) => {
     }
 
     const cfg = await config.read();
+    // 顺手对一次工具可见性（设置变更不推送，钩子是最早能感知的时机）。
+    setToolWanted(cfg);
+    void syncAdvisorTool();
     if (cfg.mode !== "periodic") return undefined;
 
     const toolName = typeof invocation?.toolName === "string" && invocation.toolName ? invocation.toolName : "?";
@@ -315,34 +638,213 @@ export default defineApp(async (sdk) => {
 
     const key = sessionPath || sessionId;
     const st = state.for(key);
-    st.toolCount += 1;
+    // 计数和统计都在这个 try 里改；离开前统一排一次写回，写回不等它。
+    try {
+      st.toolCount += 1;
 
-    // 1) 把上一次后台审阅的战果送出去。先读一次会话核对它是不是上一轮留下的，不等顾问，不碰宿主 30 秒钩子上限。
-    if (st.pendingAdvice) {
-      const advice = st.pendingAdvice;
-      st.pendingAdvice = null;
-      if (await isStaleAdvice(advice, invocation.session)) {
-        st.stats.dropped += 1;
-        await log("hana-advisor-mode: 待发建议来自上一轮，已作废");
-      } else {
-        const adviceText = buildPatrolText(advice.text, { first: !st.notified });
-        st.notified = true;
-        st.stats.injected += 1;
-        if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} appended=true`);
-        if (shape.kind === "array") {
-          return { content: [...shape.parts, { type: "text", text: adviceText }] };
+      // 1) 把上一次后台审阅的战果送出去。先读一次会话核对它是不是上一轮留下的，不等顾问，不碰宿主 30 秒钩子上限。
+      if (st.pendingAdvice) {
+        const advice = st.pendingAdvice;
+        st.pendingAdvice = null;
+        if (await isStaleAdvice(advice, invocation.session)) {
+          st.stats.dropped += 1;
+          await log("hana-advisor-mode: 待发建议来自上一轮，已作废");
+        } else {
+          const adviceText = buildPatrolText(advice.text, { first: !st.notified });
+          st.notified = true;
+          st.stats.injected += 1;
+          if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} appended=true`);
+          if (shape.kind === "array") {
+            return { content: [...shape.parts, { type: "text", text: adviceText }] };
+          }
+          const separator = shape.text.length === 0 || shape.text.endsWith("\n") ? "" : "\n\n";
+          return { content: `${shape.text}${separator}${adviceText}` };
         }
-        const separator = shape.text.length === 0 || shape.text.endsWith("\n") ? "" : "\n\n";
-        return { content: `${shape.text}${separator}${adviceText}` };
       }
-    }
 
-    // 2) 到点就在后台发起下一次审阅，不等结果。
-    if (st.toolCount % cfg.reviewEverySteps === 0 && !st.reviewing) {
-      startReview({ sessionKey: key, st, invocation: { ...invocation, toolName }, cfg });
-    }
+      // 2) 到点就在后台发起下一次审阅，不等结果。
+      if (st.toolCount % cfg.reviewEverySteps === 0 && !st.reviewing) {
+        startReview({ sessionKey: key, st, invocation: { ...invocation, toolName }, cfg });
+      }
 
-    if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} appended=false`);
+      if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} appended=false`);
+      return undefined;
+    } finally {
+      void store.save();
+    }
+  }
+
+  // ── 交付前审阅：主模型给出最终答复（没有工具调用的消息）时，后台请顾问审一遍 ──
+  // 有实质意见就以 custom 消息（display: true）发回会话并起一个回合，让主模型修正或说明。
+  // 送之前确认两件事：用户没发新消息（用户消息条数没变）、会话空闲（不在流式、不在压缩、没有排队消息）。
+  function startDeliveryReview({ st, message, invocation, cfg }) {
+    if (st.deliveryReviewing) return;
+    if (!gate.tryAcquire()) {
+      st.stats.skipped += 1;
+      void store.save();
+      return;
+    }
+    st.deliveryReviewing = true;
+    const session = invocation.session;
+    void (async () => {
+      try {
+        let messages;
+        let userCount;
+        try {
+          const { entries, leafId } = await readSessionEntries(session);
+          messages = linearizeEntries(entries, leafId);
+          userCount = userMessageCount(messages);
+        } catch (error) {
+          throw new Error(`读取会话失败（${reasonOf(error)}）`);
+        }
+        if (userCount === 0) return;
+        // 每条用户消息只审一次：顾问发回的建议会引出新的最终答复，那一次用户消息条数没变，跳过。
+        if (typeof st.deliveryUserCount === "number" && userCount <= st.deliveryUserCount) {
+          if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped userCount=${userCount}`);
+          return;
+        }
+        st.deliveryUserCount = userCount;
+        void store.save();
+
+        const target = await config.resolveModel();
+        if (target.error) throw new Error(target.error);
+
+        messages = withFinalMessage(messages, message);
+        const projection = buildAdvisorPrompt(messages, { ...cfg, focus: DELIVERY_FOCUS });
+        if (!projection.count) throw new Error("没有可审阅的记录");
+
+        const result = await askAdvisor(sdk, {
+          cfg,
+          model: target,
+          systemPrompt: deliveryPrompt(cfg.maxWords),
+          prompt: projection.text,
+        });
+        st.stats.deliveries += 1;
+        st.stats.lastAt = Date.now();
+        const silent = isSilent(result.text);
+        recordAdvisorCall(st, "delivery", result, silent ? "silent" : "ok");
+
+        if (silent) {
+          st.stats.silent += 1;
+          return;
+        }
+        if (result.stopReason === "length") {
+          await log("hana-advisor-mode: 顾问回复被输出上限截断，可调大 maxWords 或换模型");
+        }
+
+        // 送之前再确认一次：用户消息条数没变。
+        let nowCount;
+        try {
+          const { entries, leafId } = await readSessionEntries(session);
+          nowCount = userMessageCount(linearizeEntries(entries, leafId));
+        } catch (error) {
+          st.stats.dropped += 1;
+          await log(`hana-advisor-mode: 交付前建议送出前读会话失败，这次建议作废：${reasonOf(error)}`);
+          return;
+        }
+        if (nowCount !== userCount) {
+          st.stats.dropped += 1;
+          await log("hana-advisor-mode: 交付前审阅期间用户发了新消息，这次建议作废");
+          return;
+        }
+
+        // 会话不空闲时不送：流式中 send-custom 会被排成 followUp 进当前回合，新消息会起新回合，都不是「让主模型修订刚给出的答复」。
+        let status;
+        try {
+          status = await sdk.sessions.context({
+            ...(session.sessionPath ? { sessionPath: session.sessionPath } : { sessionId: session.sessionId }),
+            scope: "all",
+          });
+        } catch (error) {
+          st.stats.dropped += 1;
+          await log(`hana-advisor-mode: 核对会话状态失败，交付前建议没有送出：${reasonOf(error)}`);
+          return;
+        }
+        const queued = typeof status?.pendingMessageCount === "number" && status.pendingMessageCount > 0;
+        if (status?.isStreaming !== false || status?.isCompacting === true || queued) {
+          st.stats.dropped += 1;
+          await log(`hana-advisor-mode: 会话不空闲（streaming=${status?.isStreaming} compacting=${status?.isCompacting === true} pending=${queued}），交付前建议没有送出`);
+          return;
+        }
+
+        const payload = {
+          ...(session.sessionPath ? { sessionPath: session.sessionPath } : { sessionId: session.sessionId }),
+          scope: "all",
+          customType: DELIVERY_CUSTOM_TYPE,
+          content: buildDeliveryText(result.text),
+          display: true,
+          triggerTurn: true,
+        };
+        let sent = null;
+        try {
+          sent = await sdk.sessions.sendCustom(payload);
+        } catch (error) {
+          // 空闲 + triggerTurn 的 send-custom 在宿主里会等新回合跑完才回包；回合超过 App 侧 30 秒 RPC 上限时
+          // 调用先报超时，但消息通常已经落盘并起了回合。回读会话确认，落盘了就算已回传。
+          if (await deliveryLanded(session, payload.content)) {
+            st.stats.delivered += 1;
+            await log(`hana-advisor-mode: send-custom 回包失败（${reasonOf(error)}），但会话里已有这条顾问消息，按已回传计`);
+            sent = { ok: true, mode: null, entryId: null, recovered: true };
+          } else {
+            throw error;
+          }
+        }
+        if (sent?.ok) {
+          if (!sent.recovered) st.stats.delivered += 1;
+          if (sent.mode && sent.mode !== "triggerTurn") {
+            // 核对空闲到真正写回之间会话又忙起来了：宿主的 send-custom 会把它排成 followUp/steer 进当前回合。
+            await log(`hana-advisor-mode: 会话在核对后转为忙碌，交付前建议以 ${sent.mode} 方式进入当前回合`);
+          }
+          if (cfg.debug) await log(`hana-advisor-mode debug: delivery sent mode=${sent.mode ?? "?"}`);
+        } else {
+          st.stats.dropped += 1;
+          await log(`hana-advisor-mode: 交付前建议没有送进会话（mode=${sent?.mode ?? "?"}）`);
+        }
+      } catch (error) {
+        st.stats.errors += 1;
+        await log(`hana-advisor-mode: 交付前审阅失败，放行：${reasonOf(error)}`);
+      } finally {
+        st.deliveryReviewing = false;
+        gate.release();
+        void store.save();
+      }
+    })();
+  }
+
+  /** 回读会话，看这条顾问消息是否已经落盘（custom_message 条目，宿主给 customType 加了 app:<id>/ 前缀）。 */
+  async function deliveryLanded(session, content) {
+    try {
+      const { entries } = await readSessionEntries(session);
+      return entries.some(
+        (entry) =>
+          entry?.type === "custom_message" &&
+          entry?.customType === `app:${APP_ID}/${DELIVERY_CUSTOM_TYPE}` &&
+          entry?.content === content,
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 宿主在每条 assistant 消息定稿时调用（Pi 的 message_end）。只接最终答复：
+   * 没有工具调用、有非空文本、不是报错或中断的消息。后台发起，钩子立即返回 undefined。
+   */
+  async function handlePostAssistant(invocation) {
+    if (!isFinalAssistantMessage(invocation?.message)) return undefined;
+
+    const sessionId = invocation?.session?.sessionId || null;
+    const sessionPath = invocation?.session?.sessionPath || null;
+    if (!sessionId && !sessionPath) return undefined;
+    if (isSubagentSession(sessionPath)) return undefined;
+
+    const cfg = await config.read();
+    setToolWanted(cfg);
+    void syncAdvisorTool();
+    if (!cfg.deliveryReview || cfg.mode === "off") return undefined;
+
+    const st = state.for(sessionPath || sessionId);
+    startDeliveryReview({ st, message: invocation.message, invocation, cfg });
     return undefined;
   }
 
@@ -356,6 +858,9 @@ export default defineApp(async (sdk) => {
     if (isSubagentSession(sessionPath)) return undefined;
 
     startTurn(state.for(sessionPath || sessionId));
+    void store.save();
+    // 每轮开始重读一次设置：到了这里应用设置表肯定已登记，切模式后的第一个新轮就能纠正。
+    void reconcileAdvisorTool();
     return undefined;
   }
 
@@ -371,11 +876,17 @@ export default defineApp(async (sdk) => {
   } catch (error) {
     await log(`hana-advisor-mode: 换轮归零不可用（钩子注册失败）：${reasonOf(error)}`);
   }
+  try {
+    await sdk.hooks.onDecision("messages/post-assistant", handlePostAssistant);
+  } catch (error) {
+    await log(`hana-advisor-mode: 交付前审阅不可用（钩子注册失败）：${reasonOf(error)}`);
+  }
 
   // ── 斜杠命令 ─────────────────────────────────────────────────────
   try {
     await sdk.commands.register({
-      name: "advisor-models",
+      // 宿主会把命令名里的 - 归一成 _（SlashCommandRegistry 的 twe），菜单里只会显示下划线形式；这里直接写成下划线。
+      name: "advisor_models",
       description: "列出可用的顾问模型（provider / id），复制进设置",
       handler: async () => {
         let models;
@@ -395,25 +906,43 @@ export default defineApp(async (sdk) => {
     });
 
     await sdk.commands.register({
-      name: "advisor-stats",
+      name: "advisor_stats",
       description: "查看顾问模式的运行统计",
       handler: async () => {
         const cfg = await config.read();
         const rows = state.snapshot();
-        const head = `介入方式：${cfg.mode}；顾问模型：${cfg.advisorProvider || "未填"} / ${cfg.advisorModel || "未填"}`;
+        const head = `介入方式：${cfg.mode}；advisor 工具：${toolVisible ? "对主模型可见" : "对主模型隐藏"}；顾问模型：${cfg.advisorProvider || "未填"} / ${cfg.advisorModel || "未填"}`;
         if (!rows.length) return `${head}\n还没有记录到任何会话。`;
         const lines = rows.map((row) => {
           const s = row.stats;
           const tail = row.sessionId.split(/[\\/]/).pop() || row.sessionId;
           const label = tail.length > 28 ? `${tail.slice(0, 28)}…` : tail;
-          return `${label}  工具 ${row.toolCount}  审阅 ${s.reviews}  追加 ${s.injected}  静默 ${s.silent}  问诊 ${s.consults}  失败 ${s.errors}  跳过 ${s.skipped}  丢弃 ${s.dropped}  待发 ${row.pending}  轮次 ${s.turns}`;
+          return `${label}  工具 ${row.toolCount}  审阅 ${s.reviews}  追加 ${s.injected}  静默 ${s.silent}  问诊 ${s.consults}  交付 ${s.deliveries}  回传 ${s.delivered}  失败 ${s.errors}  跳过 ${s.skipped}  丢弃 ${s.dropped}  待发 ${row.pending}  轮次 ${s.turns}`;
         });
         return [head, ...lines].join("\n");
+      },
+    });
+
+    await sdk.commands.register({
+      name: "advisor_cost",
+      description: "查看顾问成本看板摘要，并刷新宿主用量账本",
+      handler: async () => {
+        await refreshLedger({ force: true });
+        await publishCostSnapshot();
+        const snapshot = buildCostSnapshot({ usage: usage.snapshot(), rows: state.snapshot(), ledger: ledgerState });
+        return formatCostSummary(snapshot);
       },
     });
   } catch (error) {
     await log(`hana-advisor-mode: 斜杠命令不可用（注册失败）：${reasonOf(error)}`);
   }
+
+  // 定时对账：设置变更没有任何推送，靠轮询把注册 / 注销对到当前介入方式；顺手按 TTL 刷新成本看板的账本。
+  const toolTimer = setInterval(() => {
+    void reconcileAdvisorTool();
+    void refreshLedger();
+  }, TOOL_SYNC_INTERVAL_MS);
+  toolTimer.unref?.();
 
   await sdk.logger.info("hana-advisor-mode loaded");
 });

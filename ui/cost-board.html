@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>顾问成本看板</title>
+  <link rel="stylesheet" href="./assets/cost-board.css">
+</head>
+<body>
+  <main id="board">
+    <header class="head">
+      <div class="title-row">
+        <h1>顾问成本看板</h1>
+        <span id="stamp" class="badge">读取中…</span>
+      </div>
+      <button id="refresh" class="ghost" type="button">刷新</button>
+    </header>
+
+    <p id="status" class="status" role="status">正在读取快照…</p>
+
+    <section id="summary" class="tiles" hidden>
+      <article class="tile">
+        <span class="tile-label">顾问调用（累计）</span>
+        <strong id="tile-calls" class="tile-value">0</strong>
+        <span id="tile-calls-sub" class="tile-sub">今日 0 次</span>
+      </article>
+      <article class="tile">
+        <span class="tile-label">顾问 tokens（累计）</span>
+        <strong id="tile-tokens" class="tile-value">0</strong>
+        <span id="tile-tokens-sub" class="tile-sub">输入 0 · 输出 0</span>
+      </article>
+      <article class="tile">
+        <span class="tile-label">平均耗时</span>
+        <strong id="tile-latency" class="tile-value">—</strong>
+        <span class="tile-sub">每次顾问调用</span>
+      </article>
+      <article class="tile">
+        <span class="tile-label">最近一天</span>
+        <strong id="tile-today" class="tile-value">0</strong>
+        <span id="tile-today-sub" class="tile-sub">tokens</span>
+      </article>
+    </section>
+
+    <section id="kinds-section" class="section" hidden>
+      <h2>按类型</h2>
+      <div id="kinds" class="kinds"></div>
+    </section>
+
+    <section id="sessions-section" class="section" hidden>
+      <h2>最近会话：顾问 vs 主模型</h2>
+      <p id="ledger-note" class="note"></p>
+      <div id="sessions" class="sessions"></div>
+    </section>
+
+    <section id="recent-section" class="section" hidden>
+      <h2>最近顾问调用</h2>
+      <ol id="recent" class="recent"></ol>
+    </section>
+
+    <p class="footnote">
+      顾问用量由本应用在每次调用返回时本地累计（宿主账本剥掉了应用归属，读不到）；主模型 / 宿主辅助 / 子代理的 tokens 来自宿主用量账本，
+      按会话路径取最近 500 条记录聚合，每 60 秒或运行 <code>/advisor_cost</code> 时刷新。模型未配置单价时账本金额为 0，这里只报 token。
+    </p>
+  </main>
+
+  <script>
+    window.addEventListener('error', () => {
+      const status = document.getElementById('status');
+      if (status) status.textContent = '看板加载失败：请检查应用资源或重新打开页面。';
+    }, true);
+  </script>
+  <script type="module" src="./assets/cost-board.js"></script>
+</body>
+</html>

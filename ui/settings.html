@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>顾问模式</title>
+  <link rel="stylesheet" href="./assets/advisor-settings.css">
+</head>
+<body>
+  <main id="settings">
+    <header class="head">
+      <h1>顾问模式</h1>
+      <span id="status" class="status" role="status" aria-live="polite">正在读取设置…</span>
+    </header>
+
+    <p id="fatal" class="fatal" role="alert" hidden></p>
+
+    <div id="form" hidden>
+      <section class="section">
+        <h2>介入方式</h2>
+        <div class="field">
+          <span class="label" id="mode-label">模式</span>
+          <div id="mode" class="dropdown" aria-labelledby="mode-label"></div>
+        </div>
+        <p id="mode-hint" class="hint"></p>
+      </section>
+
+      <section class="section">
+        <h2>顾问模型</h2>
+        <div class="grid grid-3">
+          <div class="field">
+            <span class="label" id="provider-label">供应商</span>
+            <div id="provider" class="dropdown" aria-labelledby="provider-label"></div>
+          </div>
+          <div class="field">
+            <span class="label" id="model-label">模型</span>
+            <div id="model" class="dropdown" aria-labelledby="model-label"></div>
+          </div>
+          <div class="field">
+            <span class="label" id="thinking-label">思考档次</span>
+            <div id="thinking" class="dropdown" aria-labelledby="thinking-label"></div>
+          </div>
+        </div>
+        <p id="model-hint" class="hint"></p>
+      </section>
+
+      <section class="section">
+        <h2>超时与预算</h2>
+        <div class="grid grid-2">
+          <label class="field">
+            <span class="label">顾问超时（秒）</span>
+            <input id="timeoutSec" type="number" inputmode="numeric" min="5" max="600" step="5">
+          </label>
+          <label class="field">
+            <span class="label">审阅间隔（次工具调用）</span>
+            <input id="reviewEverySteps" type="number" inputmode="numeric" min="1" max="500" step="1">
+          </label>
+          <label class="field">
+            <span class="label">回复上限（词）</span>
+            <input id="maxWords" type="number" inputmode="numeric" min="50" max="2000" step="10">
+          </label>
+          <label class="field">
+            <span class="label">送审上下文字符预算</span>
+            <input id="contextCharBudget" type="number" inputmode="numeric" min="2000" max="400000" step="1000">
+          </label>
+          <label class="field">
+            <span class="label">单条工具结果截断（字符）</span>
+            <input id="toolResultMaxChars" type="number" inputmode="numeric" min="200" max="50000" step="100">
+          </label>
+          <label class="field">
+            <span class="label">保留最近消息条数</span>
+            <input id="keepRecentMessages" type="number" inputmode="numeric" min="5" max="500" step="5">
+          </label>
+        </div>
+        <p class="hint">超时范围 5–600 秒；超时后放行，主循环继续。定期审阅在后台发起，不占主模型这一步的耗时。</p>
+      </section>
+
+      <section class="section">
+        <h2>开关</h2>
+        <label class="check">
+          <input id="deliveryReview" type="checkbox">
+          <span>
+            <span class="check-title">交付前审阅</span>
+            <span class="check-sub">主模型给出最终答复时后台请顾问审一遍；有意见就以顾问消息发回会话。介入方式「关闭」时不生效。</span>
+          </span>
+        </label>
+        <label class="check">
+          <input id="debug" type="checkbox">
+          <span>
+            <span class="check-title">调试日志</span>
+            <span class="check-sub">每次工具结果后记一行：工具名、是否追加了建议。</span>
+          </span>
+        </label>
+      </section>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script>
+    window.addEventListener('error', () => {
+      var node = document.getElementById('fatal');
+      if (node) { node.hidden = false; node.textContent = '设置页加载失败：请检查应用资源或重新打开设置页。'; }
+    }, true);
+  </script>
+  <script type="module" src="./assets/advisor-settings.js"></script>
+</body>
+</html>

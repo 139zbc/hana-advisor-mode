@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hana-advisor-mode",
   "name": "顾问模式",
-  "version": "0.5.0",
+  "version": "0.10.4",
   "entry": "index.js",
   "icon": "assets/icon.png",
   "minAppVersion": "1.6.69-beta",
@@ -12,7 +12,11 @@
     "app/models.infer",
     "app/hooks.tools-post-execute",
     "app/hooks.agent-before-start",
-    "app/sessions.read"
+    "app/hooks.messages-post-assistant",
+    "app/sessions.read",
+    "app/sessions.manage",
+    "app/session.start-turn",
+    "app/usage.read"
   ],
   "contributes": {
     "cards": [
@@ -22,15 +26,29 @@
         "description": "展示一次按需咨询返回的顾问建议（只读）。",
         "route": "/advisor-card.html",
         "face": { "image": "assets/advisor-cover.png" }
+      },
+      {
+        "id": "advisor-cost",
+        "title": "顾问成本看板",
+        "description": "展示顾问调用次数、tokens、耗时与最近会话的顾问 / 主模型用量对比。",
+        "route": "/cost-board.html",
+        "cardForm": "edge-to-edge",
+        "titleMode": "hide",
+        "realization": "page",
+        "fpFullPanel": true,
+        "pageIcon": "assets/cost-page-icon.png",
+        "face": { "image": "assets/cost-cover.png" }
       }
     ],
     "settings": {
       "title": "顾问模式",
+      "ui": { "route": "/settings.html" },
       "schema": {
         "properties": {
           "mode": {
             "type": "string",
             "title": "介入方式",
+            "description": "按需咨询：注册 advisor 工具，主模型在四个路口调用；定期审阅：不注册 advisor 工具（主模型看不到），由后台每满 N 次工具执行自动巡检；关闭：不注册工具、不审阅、不交审。切换后几秒内生效（定时对账），用户下一条消息提交时宿主刷新工具目录。",
             "enum": ["off", "ondemand", "periodic"],
             "default": "ondemand",
             "ui": { "enumLabels": ["关闭", "按需咨询", "定期审阅"] }
@@ -38,12 +56,20 @@
           "advisorProvider": {
             "type": "string",
             "title": "顾问 Provider",
-            "description": "sdk.models.list() 里的 provider，原样填写。用 /advisor-models 查看。"
+            "description": "设置页下拉选择；也可用 /advisor_models 查看后手填。",
+            "default": ""
           },
           "advisorModel": {
             "type": "string",
             "title": "顾问模型 ID",
-            "description": "目录里的 id 原样填写，可含 /。用 /advisor-models 查看。"
+            "description": "设置页下拉选择。",
+            "default": ""
+          },
+          "advisorThinkingLevel": {
+            "type": "string",
+            "title": "思考档次",
+            "description": "不选则用模型默认；可选值取自模型目录里的 thinkingLevels。",
+            "default": ""
           },
           "reviewEverySteps": {
             "type": "number",
@@ -56,11 +82,11 @@
             "title": "顾问回复上限（词）",
             "default": 300
           },
-          "timeoutMs": {
+          "timeoutSec": {
             "type": "number",
-            "title": "顾问超时（毫秒）",
-            "description": "顾问慢等于主模型慢。超时后放行。定期审阅在后台发起，不影响主模型这一步的耗时。",
-            "default": 45000
+            "title": "顾问超时（秒）",
+            "description": "顾问慢等于主模型慢。超时后放行。定期审阅在后台发起，不影响主模型这一步的耗时。范围 5–600 秒。",
+            "default": 45
           },
           "contextCharBudget": {
             "type": "number",
@@ -82,6 +108,12 @@
             "type": "boolean",
             "title": "调试日志",
             "description": "每次工具结果执行后记一行：工具名、是否追加了顾问建议。",
+            "default": false
+          },
+          "deliveryReview": {
+            "type": "boolean",
+            "title": "交付前审阅",
+            "description": "主模型给出最终答复（没有工具调用的消息）时，后台请顾问对照原始需求审阅一次；有实质意见就以顾问消息发回会话，由主模型修正或说明。每条用户消息最多审一次。需要 app/hooks.messages-post-assistant、app/sessions.manage、app/session.start-turn 三项授权；介入方式为「关闭」时不生效。",
             "default": false
           }
         }
