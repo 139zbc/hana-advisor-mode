@@ -3,7 +3,21 @@ import { hana } from "./sdk.js";
 const SNAPSHOT_KEY = "cost:snapshot";
 const KIND_LABELS = { consult: "按需咨询", review: "定期审阅", delivery: "交付前审阅" };
 const KIND_ORDER = ["consult", "review", "delivery"];
-const OUTCOME_LABELS = { ok: "已返回", silent: "静默", error: "失败" };
+const OUTCOME_LABELS = {
+  ok: "已返回",
+  advice: "已返回",
+  truncated: "已截断",
+  silent: "静默",
+  no_concerns: "无意见",
+  timed_out: "超时",
+  cancelled: "已取消",
+  steered: "被打断",
+  model_unavailable: "模型不可用",
+  context_overflow: "上下文超限",
+  provider_error: "提供方错误",
+  unknown: "未知结局",
+  error: "失败",
+};
 
 const $ = (id) => document.getElementById(id);
 const BOARD = $("board");
@@ -79,6 +93,23 @@ function showStatus(text) {
   status.textContent = text || "";
 }
 
+function summarizeOutcomes(attempts) {
+  const byOutcome = attempts?.byOutcome && typeof attempts.byOutcome === "object" ? attempts.byOutcome : {};
+  const result = { total: 0, returned: 0, silent: 0, truncated: 0, timedOut: 0, failed: 0, cancelled: 0 };
+  for (const [key, value] of Object.entries(byOutcome)) {
+    const count = typeof value === "number" && value > 0 ? Math.round(value) : 0;
+    if (!count) continue;
+    if (key === "ok" || key === "advice") result.returned += count;
+    else if (key === "silent" || key === "no_concerns") result.silent += count;
+    else if (key === "truncated") result.truncated += count;
+    else if (key === "timed_out") result.timedOut += count;
+    else if (key === "cancelled" || key === "steered") result.cancelled += count;
+    else result.failed += count;
+  }
+  result.total = typeof attempts?.total === "number" && attempts.total > 0 ? Math.round(attempts.total) : 0;
+  return result;
+}
+
 function renderKinds(usage) {
   const container = $("kinds");
   container.replaceChildren();
@@ -93,7 +124,7 @@ function renderKinds(usage) {
     top.append(el("span", "kind-name", KIND_LABELS[kind]), el("span", "kind-calls", `${calls} 次`));
     card.append(top);
     card.append(el("div", "kind-tokens", `${tokens(total)} tokens`));
-    card.append(el("div", "kind-sub", `均耗时 ${seconds(b.elapsedMs, calls)} · 输入 ${tokens(b.input)} · 输出 ${tokens(b.output)}`));
+    card.append(el("div", "kind-sub", `均耗时 ${seconds(b.elapsedMs, calls)}（按已返回） · 输入 ${tokens(b.input)} · 输出 ${tokens(b.output)} · 缓存读 ${tokens(b.cacheRead)} · 写 ${tokens(b.cacheWrite)}${Number(b.unknownUsageCalls) > 0 ? ` · 用量未知 ${Number(b.unknownUsageCalls)} 次` : ""}`));
     const bar = el("div", "kind-bar");
     const fill = el("i");
     fill.style.width = `${Math.round((total / maxTokens) * 100)}%`;
@@ -152,7 +183,8 @@ function renderSessions(snapshot) {
     const advisor = row.advisor && typeof row.advisor === "object" ? row.advisor : {};
     const l = row.ledger && typeof row.ledger === "object" ? row.ledger : {};
     const available = l.available === true;
-    parts.append(part(`顾问（${Number(advisor.calls) || 0} 次）`, tokens(advisor.totalTokens), "consult"));
+    const cacheText = Number(advisor.cacheRead) || Number(advisor.cacheWrite) ? `，缓存读 ${tokens(advisor.cacheRead)} / 写 ${tokens(advisor.cacheWrite)}` : "";
+    parts.append(part(`顾问（${Number(advisor.calls) || 0} 次${cacheText}）`, tokens(advisor.totalTokens), "consult"));
     parts.append(part("主模型", available ? tokens(l.main?.totalTokens) : "—"));
     parts.append(part("宿主辅助", available ? tokens(l.utility?.totalTokens) : "—"));
     parts.append(part("子代理", available ? tokens(l.subagent?.totalTokens) : "—"));
@@ -197,8 +229,12 @@ function renderRecent(usage) {
     li.append(el("span", "r-kind", KIND_LABELS[entry.kind] || entry.kind || ""));
     li.append(el("span", "r-model", entry.model || ""));
     const right = el("span", "r-tokens");
-    right.append(document.createTextNode(`${tokens(entry.totalTokens)} tokens · ${seconds(entry.elapsedMs, 1)} · `));
-    const outcome = el("span", `r-outcome${entry.outcome === "error" ? " error" : ""}`, OUTCOME_LABELS[entry.outcome] || entry.outcome || "");
+    const known = entry.usageKnown !== false && entry.totalTokens !== null && entry.totalTokens !== undefined;
+    const tokenText = known
+      ? `${tokens(entry.totalTokens)} tokens · 缓存读 ${tokens(entry.cacheRead)} / 写 ${tokens(entry.cacheWrite)}`
+      : "用量未知";
+    right.append(document.createTextNode(`${tokenText} · ${seconds(entry.elapsedMs, 1)} · `));
+    const outcome = el("span", `r-outcome${entry.outcome === "error" || entry.outcome === "provider_error" || entry.outcome === "timed_out" ? " error" : ""}`, OUTCOME_LABELS[entry.outcome] || entry.outcome || "");
     right.append(outcome);
     li.append(right);
     list.append(li);
@@ -224,13 +260,26 @@ function render(snapshot) {
   const days = Array.isArray(usage.days) ? usage.days : [];
   const today = days.find((item) => item && item.day === dayKey(Date.now()));
 
-  $("tile-calls").textContent = tokens(total.calls);
-  $("tile-calls-sub").textContent = `今日 ${tokens(today?.calls)} 次`;
+  const attemptsRaw = usage.attempts && typeof usage.attempts === "object" ? usage.attempts : null;
+  const outcomes = summarizeOutcomes(attemptsRaw || { total: total.calls, byOutcome: { ok: total.calls } });
+  $("tile-calls").textContent = tokens(outcomes.total);
+  const answered = outcomes.returned + outcomes.silent + outcomes.truncated;
+  const outcomeBits = [`已返回 ${tokens(answered)}`];
+  if (outcomes.silent) outcomeBits.push(`静默 ${tokens(outcomes.silent)}`);
+  if (outcomes.truncated) outcomeBits.push(`截断 ${tokens(outcomes.truncated)}`);
+  if (outcomes.timedOut) outcomeBits.push(`超时 ${tokens(outcomes.timedOut)}`);
+  if (outcomes.failed) outcomeBits.push(`失败 ${tokens(outcomes.failed)}`);
+  if (outcomes.cancelled) outcomeBits.push(`取消/打断 ${tokens(outcomes.cancelled)}`);
+  $("tile-calls-sub").textContent = `${outcomeBits.join(" · ")} · 今日已返回 ${tokens(today?.calls)} 次`;
   $("tile-tokens").textContent = tokens(total.totalTokens);
-  $("tile-tokens-sub").textContent = `输入 ${tokens(total.input)} · 输出 ${tokens(total.output)}`;
-  $("tile-latency").textContent = seconds(total.elapsedMs, total.calls);
+  const unknownPart = Number(total.unknownUsageCalls) > 0 ? ` · 用量未知 ${Number(total.unknownUsageCalls)} 次` : "";
+  $("tile-tokens-sub").textContent = `输入 ${tokens(total.input)} · 输出 ${tokens(total.output)} · 缓存读 ${tokens(total.cacheRead)} · 写 ${tokens(total.cacheWrite)}${unknownPart}`;
+  const attemptDuration = Number(attemptsRaw?.elapsedMs) > 0 ? attemptsRaw.elapsedMs : total.elapsedMs;
+  const attemptCalls = outcomes.total || total.calls;
+  $("tile-latency").textContent = seconds(attemptDuration, attemptCalls);
+  $("tile-latency-sub").textContent = `每次尝试（含失败/取消）· 已返回均耗时 ${seconds(total.elapsedMs, total.calls)}`;
   $("tile-today").textContent = tokens(today?.totalTokens);
-  $("tile-today-sub").textContent = `今日 tokens（${today?.calls ? tokens(today.calls) : 0} 次）`;
+  $("tile-today-sub").textContent = `今日已返回 tokens（${today?.calls ? tokens(today.calls) : 0} 次，缓存读 ${tokens(today?.cacheRead)} / 写 ${tokens(today?.cacheWrite)}）`;
   $("summary").hidden = false;
 
   renderKinds(usage);

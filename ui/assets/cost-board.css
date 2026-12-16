@@ -176,6 +176,7 @@ a:focus-visible {
 .kind-sub {
   font-size: 11px;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .kind-bar {
   height: 4px;
@@ -305,7 +306,7 @@ a:focus-visible {
 }
 .recent .r-tokens {
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  white-space: normal;
   text-align: right;
 }
 .recent .r-outcome {

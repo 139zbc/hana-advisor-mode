@@ -1,11 +1,20 @@
 import crypto from "node:crypto";
 import { defineApp } from "./sdk/app-contract/server-client.js";
-import { askAdvisor } from "./lib/advisor.js";
+import { askAdvisor, isAnsweredOutcome, isFailureOutcome } from "./lib/advisor.js";
 import { createConfigReader, reasonOf, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN } from "./lib/config.js";
-import { buildAdvisorPrompt, isFinalAssistantMessage, linearizeEntries, userMessageCount, withFinalMessage } from "./lib/context.js";
+import {
+  analyzeDeliveryBranch,
+  buildAdvisorPrompt,
+  collectImages,
+  deliveryObjectKey,
+  isFinalAssistantMessage,
+  linearizeEntries,
+  userMessageCount,
+  withFinalMessage,
+} from "./lib/context.js";
 import { acceptancePrompt, buildDeliveryText, buildPatrolText, deliveryPrompt, isSilent, patrolPrompt } from "./lib/prompts.js";
 import { buildCostSnapshot, createUsageTracker, formatCostSummary, RECENT_SESSIONS, summarizeLedger } from "./lib/cost.js";
-import { createConcurrencyGate, createSessionState, recordSessionAdvisorUsage, startTurn } from "./lib/state.js";
+import { createConcurrencyGate, createSessionState, recordSessionAdvisorUsage, resetDeliveryRequest, startTurn } from "./lib/state.js";
 import { createStatsStore } from "./lib/stats-store.js";
 
 export const name = "hana-advisor-mode";
@@ -18,7 +27,11 @@ const ADVICE_ITEM_PREFIX = "advice:item:";
 const ADVICE_INDEX_KEY = "advice:index";
 const ADVICE_KEEP = 20;
 const DELIVERY_CUSTOM_TYPE = "delivery-review";
-const DELIVERY_FOCUS = "主模型刚给出最终答复（投影最后一条 [助手]），请对照原始需求审阅这份交付。";
+const DELIVERY_FOCUS = "主模型刚给出最终答复（投影最后一条 [助手]），请对照用户的原始需求与后续更正审阅这份交付。";
+/** 每个用户请求最多 2 次有效审阅：首次 + 有新实质工具步骤的一次修订复审。 */
+const DELIVERY_MAX_REVIEWS = 2;
+/** 同一对象技术失败后允许一次有界重试的最短退避间隔（不启动定时器，等下一次钩子）。 */
+const DELIVERY_RETRY_BACKOFF_MS = 5000;
 /** advisor 工具可见性对账间隔：设置变更不推送，轮询发现（按需咨询注册，其余模式不注册）。 */
 const TOOL_SYNC_INTERVAL_MS = 5000;
 /** 成本看板：给看板页的快照键（storage.global）、账本每次读多少条、多久重读一次。 */
@@ -89,11 +102,136 @@ function isSubagentSession(sessionPath) {
   return /(^|[\\/])(subagent-sessions|workflow-sessions)([\\/]|$)/i.test(sessionPath);
 }
 
+/** 模型目录的 input 是否声明支持图片；不在代码里硬编码模型名单。 */
+function modelSupportsVision(modelInfo) {
+  return Boolean(modelInfo && Array.isArray(modelInfo.input) && modelInfo.input.includes("image"));
+}
+
+function failureText(outcome, settlement) {
+  if (outcome === "timed_out") return settlement?.error || "顾问超时";
+  if (outcome === "cancelled") return settlement?.error || "顾问请求被取消";
+  if (outcome === "steered") return settlement?.error || "顾问请求被用户新消息打断";
+  if (outcome === "context_overflow") return `对话超出顾问模型上下文窗口（${settlement?.error || "context_overflow"}）`;
+  if (outcome === "model_unavailable") return settlement?.error || "顾问模型不可用";
+  return settlement?.error || "顾问调用失败";
+}
+
+function sessionKeyOf(session) {
+  if (!session) return null;
+  return session.sessionPath || session.sessionId || null;
+}
+
 export default defineApp(async (sdk) => {
   const config = createConfigReader(sdk);
   const state = createSessionState();
   const gate = createConcurrencyGate(6);
   const usage = createUsageTracker();
+  /** 在途顾问请求：按会话键保存请求级 AbortController，换轮时取消旧请求（不绑定已返回钩子的生命周期 signal）。 */
+  const activeRequests = new Map();
+
+  function trackRequest(sessionKey, controller) {
+    if (!sessionKey) return () => {};
+    let set = activeRequests.get(sessionKey);
+    if (!set) {
+      set = new Set();
+      activeRequests.set(sessionKey, set);
+    }
+    set.add(controller);
+    return () => {
+      const current = activeRequests.get(sessionKey);
+      if (!current) return;
+      current.delete(controller);
+      if (!current.size) activeRequests.delete(sessionKey);
+    };
+  }
+
+  /** 取消某会话在途顾问请求；outcome 写入 AbortSignal.reason，供 askAdvisor 归一结局。 */
+  function cancelSessionRequests(sessionKey, outcome = "steered") {
+    const set = activeRequests.get(sessionKey);
+    if (!set || !set.size) return 0;
+    let count = 0;
+    for (const controller of [...set]) {
+      if (controller.signal.aborted) continue;
+      controller.abort({ outcome });
+      count += 1;
+    }
+    return count;
+  }
+
+  /** 取消全部在途顾问请求（设置切到关闭时调用）。 */
+  function cancelAllRequests(outcome = "cancelled") {
+    let count = 0;
+    for (const key of [...activeRequests.keys()]) count += cancelSessionRequests(key, outcome);
+    return count;
+  }
+
+  async function runAdvisor({ sessionKey, kind, target, cfg, systemPrompt, prompt, images = [], callToken }) {
+    const controller = new AbortController();
+    const untrack = trackRequest(sessionKey, controller);
+    void kind;
+    try {
+      return await askAdvisor(sdk, {
+        cfg,
+        model: target,
+        systemPrompt,
+        prompt,
+        images,
+        signal: controller.signal,
+        callToken,
+      });
+    } finally {
+      untrack();
+    }
+  }
+
+  /**
+   * 组装一次送审输入：图片只转发会话条目里的内联 base64 图片；模型 input 不含 image 时不转发，
+   * 改用明确的无图提示词；投影里的图片占位写明附带或省略原因。
+   */
+  function buildAdvisorInput(messages, { cfg, target, focus, promptFn }) {
+    const imageInfo = collectImages(messages);
+    const supportsVision = modelSupportsVision(target?.info);
+    const images = supportsVision ? imageInfo.images : [];
+    const seesImages = images.length > 0;
+    const imagesCoverage = {
+      total: imageInfo.total,
+      included: images.length,
+      omitted: imageInfo.total - images.length,
+      supported: supportsVision,
+      references: imageInfo.reasons.reference || 0,
+      reason:
+        imageInfo.total === 0
+          ? null
+          : !supportsVision
+            ? "unsupported"
+            : images.length === 0
+              ? (imageInfo.reasons.reference || 0) >= imageInfo.total
+                ? "reference-only"
+                : "unavailable-or-limit"
+              : images.length < imageInfo.total
+                ? "partial"
+                : null,
+      reasons: imageInfo.reasons,
+    };
+    let imageMode = null;
+    if (imageInfo.total > 0) {
+      if (!supportsVision) imageMode = "omitted-unsupported";
+      else if (images.length === 0) {
+        imageMode = (imageInfo.reasons.reference || 0) >= imageInfo.total ? "omitted-reference" : "omitted-limit";
+      } else if (images.length < imageInfo.total) imageMode = "mixed";
+      else imageMode = "attached";
+    }
+    const systemPrompt = promptFn(cfg.maxWords, { images: seesImages });
+    const projection = buildAdvisorPrompt(messages, {
+      ...cfg,
+      focus,
+      modelInfo: target?.info,
+      systemPrompt,
+      imageMode,
+      imagesCoverage,
+    });
+    return { images, seesImages, imagesCoverage, imageMode, systemPrompt, projection };
+  }
 
   async function log(message) {
     try {
@@ -121,9 +259,9 @@ export default defineApp(async (sdk) => {
    * 每次建议一个独立快照，旧卡重挂时不会被同一会话或全局最新建议覆盖。
    * `advice:session:<id>` 与 `advice:latest` 保留为无 route 参数时的退回来源。
    */
-  async function rememberAdvice({ sessionId, text, model }) {
+  async function rememberAdvice({ sessionId, text, model, meta = null }) {
     const id = crypto.randomUUID();
-    const record = { id, text, model, createdAt: Date.now(), sessionId: sessionId || null };
+    const record = { id, text, model, createdAt: Date.now(), sessionId: sessionId || null, ...(meta || {}) };
     try {
       await sdk.storage.global.set(`${ADVICE_ITEM_PREFIX}${id}`, record);
       if (sessionId) await sdk.storage.global.set(adviceSessionKey(sessionId), record);
@@ -160,6 +298,7 @@ export default defineApp(async (sdk) => {
       },
       sessionPermission: { readOnly: true },
       execute: async (args) => {
+        const startedAt = Date.now();
         const cfg = await config.read();
         if (cfg.mode === "off") {
           return textResult(`顾问模式已关闭（设置 → 顾问模式 → 介入方式）。${KEEP_GOING}`);
@@ -170,51 +309,99 @@ export default defineApp(async (sdk) => {
         if (!sessionId && !sessionPath) {
           return textResult(`顾问暂不可用：无法定位会话。${KEEP_GOING}`);
         }
+        const sessionKey = sessionPath || sessionId;
+        const consultState = state.for(sessionKey);
+
+        const fail = async (outcome, reason, settlement = null) => {
+          consultState.stats.errors += 1;
+          consultState.stats.lastAt = Date.now();
+          if (outcome === "timed_out") consultState.stats.timeouts += 1;
+          if (outcome === "cancelled" || outcome === "steered") consultState.stats.cancelled += 1;
+          const record = settlement || {
+            outcome,
+            text: "",
+            usage: null,
+            usageKnown: false,
+            elapsedMs: Date.now() - startedAt,
+            model: "",
+            error: reason,
+          };
+          recordAdvisorCall(consultState, "consult", record, outcome);
+          await log(`hana-advisor-mode: 按需咨询失败（${outcome}）：${reason}`);
+          return textResult(`顾问暂不可用：${reason}。${KEEP_GOING}`, { error: reason, outcome, elapsedMs: record.elapsedMs });
+        };
 
         const target = await config.resolveModel();
-        if (target.error) {
-          return textResult(`顾问暂不可用：${target.error}。${KEEP_GOING}`, { error: target.error });
-        }
+        if (target.error) return fail("model_unavailable", target.error);
 
-        let projection;
+        let messages;
         try {
           const ref = sessionId ? { sessionId } : { sessionPath };
           const { entries, leafId } = await sdk.sessions.entries({ ...ref, scope: "all" });
-          projection = buildAdvisorPrompt(linearizeEntries(entries, leafId), { ...cfg, focus: args?.focus });
+          messages = linearizeEntries(entries, leafId);
         } catch (error) {
-          const reason = `读取会话失败（${reasonOf(error)}）`;
-          return textResult(`顾问暂不可用：${reason}。${KEEP_GOING}`, { error: reason });
-        }
-        if (!projection.count) {
-          return textResult(`顾问暂不可用：会话里还没有可审阅的记录。${KEEP_GOING}`);
+          return fail("unknown", `读取会话失败（${reasonOf(error)}）`);
         }
 
+        const input = buildAdvisorInput(messages, {
+          cfg,
+          target,
+          focus: args?.focus,
+          promptFn: acceptancePrompt,
+        });
+        const projection = input.projection;
+        if (!projection.count) return fail("unknown", "会话里还没有可审阅的记录");
+
+        let result;
         try {
-          const result = await askAdvisor(sdk, {
+          result = await runAdvisor({
+            sessionKey,
+            kind: "consult",
+            target,
             cfg,
-            model: target,
-            systemPrompt: acceptancePrompt(cfg.maxWords),
+            systemPrompt: input.systemPrompt,
             prompt: projection.text,
-          });
-          const consultState = state.for(sessionPath || sessionId);
-          consultState.stats.consults += 1;
-          consultState.stats.lastAt = Date.now();
-          recordAdvisorCall(consultState, "consult", result);
-          const saved = await rememberAdvice({ sessionId, text: result.text, model: result.model });
-          return textResult(`[顾问建议]\n${result.text}`, {
-            model: result.model,
-            usage: result.usage,
-            elapsedMs: result.elapsedMs,
-            messages: projection.count,
-            dropped: projection.dropped,
-            ...(saved ? { card: { route: saved.route, title: CARD_TITLE } } : {}),
+            images: input.images,
+            callToken: args?.context?.callToken,
           });
         } catch (error) {
-          // 失败要可见，但不能把主模型卡在这里。
-          const reason = reasonOf(error);
-          await log(`hana-advisor-mode: 按需咨询失败：${reason}`);
-          return textResult(`顾问暂不可用：${reason}。${KEEP_GOING}`, { error: reason });
+          return fail("provider_error", reasonOf(error));
         }
+
+        const outcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
+        if (!isAnsweredOutcome(outcome)) {
+          return fail(outcome, failureText(outcome, result), result);
+        }
+
+        consultState.stats.consults += 1;
+        consultState.stats.lastAt = Date.now();
+        if (outcome === "truncated") consultState.stats.truncated += 1;
+        recordAdvisorCall(consultState, "consult", result, outcome);
+        const saved = await rememberAdvice({
+          sessionId,
+          text: result.text,
+          model: result.model,
+          meta: {
+            outcome,
+            elapsedMs: result.elapsedMs,
+            truncated: outcome === "truncated" || projection.truncated,
+            coverage: projection.coverage,
+            images: input.imagesCoverage,
+          },
+        });
+        return textResult(`[顾问建议]\n${result.text}`, {
+          model: result.model,
+          ...(result.usageKnown && result.usage ? { usage: result.usage } : {}),
+          elapsedMs: result.elapsedMs,
+          outcome,
+          truncated: outcome === "truncated",
+          messages: projection.count,
+          kept: projection.kept,
+          dropped: projection.dropped,
+          coverage: projection.coverage,
+          images: input.imagesCoverage,
+          ...(saved ? { card: { route: saved.route, title: CARD_TITLE } } : {}),
+        });
       },
     };
   }
@@ -306,6 +493,8 @@ export default defineApp(async (sdk) => {
       thinkingLevels: levels,
       defaultThinkingLevel: typeof model.defaultThinkingLevel === "string" ? model.defaultThinkingLevel : "",
       contextWindow: typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow) ? model.contextWindow : null,
+      maxTokens: typeof model.maxTokens === "number" && Number.isFinite(model.maxTokens) ? model.maxTokens : null,
+      input: Array.isArray(model.input) ? model.input.filter((value) => value === "text" || value === "image") : null,
     };
   }
 
@@ -372,7 +561,11 @@ export default defineApp(async (sdk) => {
   /** 写入设置并立即让本进程的新鲜读与工具可见性生效。 */
   async function applySettingPatch(patch) {
     await sdk.config.setMany(patch);
-    await config.read({ fresh: true });
+    const fresh = await config.read({ fresh: true });
+    if (fresh.mode === "off") {
+      const cancelled = cancelAllRequests("cancelled");
+      if (cancelled > 0) await log(`hana-advisor-mode: 介入方式已关闭，取消 ${cancelled} 个在途顾问请求`);
+    }
     await reconcileAdvisorTool();
   }
 
@@ -411,10 +604,20 @@ export default defineApp(async (sdk) => {
   let ledgerTransientFailures = 0;
   let snapshotFailing = false;
 
-  /** 记一次成功拿到返回的顾问调用：进全局用量、进会话的顾问用量、落盘并刷新看板快照。 */
-  function recordAdvisorCall(st, kind, result, outcome = "ok") {
-    usage.record({ kind, model: result?.model || "", usage: result?.usage, elapsedMs: result?.elapsedMs, outcome });
-    recordSessionAdvisorUsage(st, result?.usage, result?.elapsedMs);
+  /** 记一次顾问尝试（含失败）：进全局用量/尝试结局、会话用量（仅已返回）、落盘并刷新看板快照。 */
+  function recordAdvisorCall(st, kind, result, outcome = "advice") {
+    const answered = isAnsweredOutcome(outcome);
+    const usageKnown = result?.usageKnown === true && result?.usage && typeof result.usage === "object";
+    usage.record({
+      kind,
+      model: result?.model || "",
+      usage: answered && usageKnown ? result.usage : null,
+      elapsedMs: result?.elapsedMs,
+      outcome,
+    });
+    if (st && answered) {
+      recordSessionAdvisorUsage(st, usageKnown ? result.usage : null, result?.elapsedMs, { unknown: !usageKnown });
+    }
     void store.save();
     void publishCostSnapshot();
     // 账本还没拉过（启动时没有会话，或上次被拒后没重试）：趁这次调用把对比数字补上。
@@ -535,10 +738,39 @@ export default defineApp(async (sdk) => {
     }
     st.reviewing = true;
     const turn = st.turn;
+    const startedAt = Date.now();
+    const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
     void (async () => {
+      const recordFailure = async (outcome, reason, settlement = null, target = null) => {
+        if (outcome === "timed_out") st.stats.timeouts += 1;
+        if (outcome === "cancelled" || outcome === "steered") {
+          st.stats.cancelled += 1;
+          st.stats.dropped += 1;
+        } else {
+          st.stats.errors += 1;
+        }
+        const record = settlement || {
+          outcome,
+          text: "",
+          usage: null,
+          usageKnown: false,
+          elapsedMs: Date.now() - startedAt,
+          model: targetModel(target),
+          error: reason,
+        };
+        recordAdvisorCall(st, "review", record, outcome);
+        if (outcome === "cancelled" || outcome === "steered") {
+          await log(`hana-advisor-mode: 定期审阅已取消：${reason}`);
+        } else {
+          await log(`hana-advisor-mode: 定期审阅失败，放行：${reason}`);
+        }
+      };
       try {
         const target = await config.resolveModel();
-        if (target.error) throw new Error(target.error);
+        if (target.error) {
+          await recordFailure("model_unavailable", target.error, null, target);
+          return;
+        }
 
         let messages;
         let userCount;
@@ -547,30 +779,44 @@ export default defineApp(async (sdk) => {
           messages = linearizeEntries(entries, leafId);
           userCount = userMessageCount(messages);
         } catch (error) {
-          throw new Error(`读取会话失败（${reasonOf(error)}）`);
+          await recordFailure("unknown", `读取会话失败（${reasonOf(error)}）`, null, target);
+          return;
         }
         messages = [...messages, toolResultMessage(invocation)];
 
-        const projection = buildAdvisorPrompt(messages, cfg);
-        if (!projection.count) throw new Error("没有可审阅的记录");
-
-        const result = await askAdvisor(sdk, {
-          cfg,
-          model: target,
-          systemPrompt: patrolPrompt(cfg.maxWords),
-          prompt: projection.text,
-        });
-        st.stats.reviews += 1;
-        st.stats.lastAt = Date.now();
-        const silent = isSilent(result.text);
-        recordAdvisorCall(st, "review", result, silent ? "silent" : "ok");
-
-        if (silent) {
-          st.stats.silent += 1;
+        const input = buildAdvisorInput(messages, { cfg, target, promptFn: patrolPrompt });
+        const projection = input.projection;
+        if (!projection.count) {
+          await recordFailure("unknown", "没有可审阅的记录", null, target);
           return;
         }
-        if (result.stopReason === "length") {
+
+        const result = await runAdvisor({
+          sessionKey,
+          kind: "review",
+          target,
+          cfg,
+          systemPrompt: input.systemPrompt,
+          prompt: projection.text,
+          images: input.images,
+        });
+        if (!isAnsweredOutcome(result.outcome)) {
+          await recordFailure(result.outcome, failureText(result.outcome, result), result, target);
+          return;
+        }
+
+        const outcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
+        st.stats.reviews += 1;
+        st.stats.lastAt = Date.now();
+        if (outcome === "truncated") {
+          st.stats.truncated += 1;
           await log("hana-advisor-mode: 顾问回复被输出上限截断，可调大 maxWords 或换模型");
+        }
+        recordAdvisorCall(st, "review", result, outcome);
+
+        if (outcome === "no_concerns") {
+          st.stats.silent += 1;
+          return;
         }
         if (st.turn !== turn) {
           st.stats.dropped += 1;
@@ -589,8 +835,6 @@ export default defineApp(async (sdk) => {
         void store.save();
       }
     })();
-    // sessionKey 目前用不到；保留参数位，方便以后按会话取消。
-    void sessionKey;
   }
 
   /**
@@ -676,7 +920,9 @@ export default defineApp(async (sdk) => {
 
   // ── 交付前审阅：主模型给出最终答复（没有工具调用的消息）时，后台请顾问审一遍 ──
   // 有实质意见就以 custom 消息（display: true）发回会话并起一个回合，让主模型修正或说明。
-  // 送之前确认两件事：用户没发新消息（用户消息条数没变）、会话空闲（不在流式、不在压缩、没有排队消息）。
+  // 状态机：按稳定用户条目 + 工作进展（旧工具步骤数/最后工具结果条目）+ 答复哈希去重；
+  // 每个用户请求最多 2 次有效审阅（首次 + 有新工具步骤的修订复审）；同一对象失败最多一次有界重试（退避）。
+  // 送之前确认用户没发新消息、会话空闲、会话里还没有同内容顾问消息（防重复投递）。
   function startDeliveryReview({ st, message, invocation, cfg }) {
     if (st.deliveryReviewing) return;
     if (!gate.tryAcquire()) {
@@ -686,64 +932,183 @@ export default defineApp(async (sdk) => {
     }
     st.deliveryReviewing = true;
     const session = invocation.session;
+    const sessionKey = sessionKeyOf(session);
+    const startedAt = Date.now();
     void (async () => {
       try {
         let messages;
-        let userCount;
         try {
           const { entries, leafId } = await readSessionEntries(session);
           messages = linearizeEntries(entries, leafId);
-          userCount = userMessageCount(messages);
         } catch (error) {
-          throw new Error(`读取会话失败（${reasonOf(error)}）`);
-        }
-        if (userCount === 0) return;
-        // 每条用户消息只审一次：顾问发回的建议会引出新的最终答复，那一次用户消息条数没变，跳过。
-        if (typeof st.deliveryUserCount === "number" && userCount <= st.deliveryUserCount) {
-          if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped userCount=${userCount}`);
+          st.delivery.lastOutcome = "unknown";
+          st.stats.errors += 1;
+          recordAdvisorCall(
+            st,
+            "delivery",
+            {
+              outcome: "unknown",
+              model: "",
+              usage: null,
+              usageKnown: false,
+              elapsedMs: Date.now() - startedAt,
+              error: `读取会话失败（${reasonOf(error)}）`,
+            },
+            "unknown",
+          );
+          await log(`hana-advisor-mode: 交付前审阅失败，放行：读取会话失败（${reasonOf(error)}）`);
           return;
         }
-        st.deliveryUserCount = userCount;
+
+        const branch = deliveryObjectKey(messages, message);
+        if (branch.userCount === 0) return;
+
+        // 0.10.4 旧存档只有 deliveryUserCount：不重复审同一用户消息范围，保守标记为已审过。
+        if (
+          !st.delivery.requestKey &&
+          st.delivery.reviews === 0 &&
+          typeof st.deliveryUserCount === "number" &&
+          st.deliveryUserCount > 0 &&
+          branch.userCount <= st.deliveryUserCount
+        ) {
+          st.delivery.requestKey = branch.requestKey;
+          st.delivery.reviews = DELIVERY_MAX_REVIEWS;
+          st.delivery.lastToolSteps = branch.toolSteps;
+          st.delivery.lastProgressKey = branch.progressKey;
+          st.delivery.lastObjectKey = branch.objectKey;
+          st.delivery.lastOutcome = "legacy_reviewed";
+          void store.save();
+          if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped legacy userCount=${branch.userCount}`);
+          return;
+        }
+
+        if (st.delivery.requestKey !== branch.requestKey) {
+          resetDeliveryRequest(st, branch.requestKey);
+        }
+        const d = st.delivery;
+
+        if (d.lastObjectKey === branch.objectKey) {
+          if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped duplicate object=${branch.objectKey}`);
+          return;
+        }
+        if (d.reviews >= DELIVERY_MAX_REVIEWS) {
+          if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped maxReviews=${d.reviews}`);
+          return;
+        }
+        const sameObjectRetry = d.lastAttemptKey === branch.objectKey && isFailureOutcome(d.lastOutcome);
+        if (sameObjectRetry) {
+          if (Date.now() - d.lastAttemptAt < DELIVERY_RETRY_BACKOFF_MS) {
+            if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped retryBackoff object=${branch.objectKey}`);
+            return;
+          }
+        } else if (d.reviews >= 1) {
+          // 修订复审：只有出现新的实质工具步骤才允许；纯重述不复审。
+          if (!(branch.toolSteps > d.lastToolSteps)) {
+            if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped noNewSteps reviews=${d.reviews}`);
+            return;
+          }
+        }
+
+        // 认领这次尝试（先落盘再请求，重启/失败不会反复触发）。
+        d.reviews += 1;
+        d.lastAttemptKey = branch.objectKey;
+        d.lastAttemptAt = Date.now();
+        d.lastOutcome = "pending";
+        d.lastToolSteps = branch.toolSteps;
+        d.lastProgressKey = branch.progressKey;
+        st.deliveryUserCount = branch.userCount;
         void store.save();
 
         const target = await config.resolveModel();
-        if (target.error) throw new Error(target.error);
-
-        messages = withFinalMessage(messages, message);
-        const projection = buildAdvisorPrompt(messages, { ...cfg, focus: DELIVERY_FOCUS });
-        if (!projection.count) throw new Error("没有可审阅的记录");
-
-        const result = await askAdvisor(sdk, {
-          cfg,
-          model: target,
-          systemPrompt: deliveryPrompt(cfg.maxWords),
-          prompt: projection.text,
-        });
-        st.stats.deliveries += 1;
-        st.stats.lastAt = Date.now();
-        const silent = isSilent(result.text);
-        recordAdvisorCall(st, "delivery", result, silent ? "silent" : "ok");
-
-        if (silent) {
-          st.stats.silent += 1;
+        if (target.error) {
+          d.lastOutcome = "model_unavailable";
+          st.stats.errors += 1;
+          recordAdvisorCall(
+            st,
+            "delivery",
+            { outcome: "model_unavailable", model: "", usage: null, usageKnown: false, elapsedMs: Date.now() - startedAt, error: target.error },
+            "model_unavailable",
+          );
+          await log(`hana-advisor-mode: 交付前审阅失败，放行：${target.error}`);
           return;
         }
-        if (result.stopReason === "length") {
-          await log("hana-advisor-mode: 顾问回复被输出上限截断，可调大 maxWords 或换模型");
+
+        const withFinal = withFinalMessage(messages, message);
+        const input = buildAdvisorInput(withFinal, { cfg, target, focus: DELIVERY_FOCUS, promptFn: deliveryPrompt });
+        const projection = input.projection;
+        if (!projection.count) {
+          d.lastOutcome = "unknown";
+          st.stats.errors += 1;
+          recordAdvisorCall(
+            st,
+            "delivery",
+            { outcome: "unknown", model: `${target.provider}/${target.model}`, usage: null, usageKnown: false, elapsedMs: Date.now() - startedAt, error: "没有可审阅的记录" },
+            "unknown",
+          );
+          await log("hana-advisor-mode: 交付前审阅失败，放行：没有可审阅的记录");
+          return;
         }
 
-        // 送之前再确认一次：用户消息条数没变。
-        let nowCount;
+        const result = await runAdvisor({
+          sessionKey,
+          kind: "delivery",
+          target,
+          cfg,
+          systemPrompt: input.systemPrompt,
+          prompt: projection.text,
+          images: input.images,
+        });
+        if (!isAnsweredOutcome(result.outcome)) {
+          d.lastOutcome = result.outcome;
+          if (result.outcome === "timed_out") st.stats.timeouts += 1;
+          if (result.outcome === "cancelled" || result.outcome === "steered") {
+            st.stats.cancelled += 1;
+            st.stats.dropped += 1;
+          } else {
+            st.stats.errors += 1;
+          }
+          recordAdvisorCall(st, "delivery", result, result.outcome);
+          if (result.outcome === "cancelled" || result.outcome === "steered") {
+            await log(`hana-advisor-mode: 交付前审阅已取消：${failureText(result.outcome, result)}`);
+          } else {
+            await log(`hana-advisor-mode: 交付前审阅失败，放行：${failureText(result.outcome, result)}`);
+          }
+          return;
+        }
+
+        const outcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
+        st.stats.deliveries += 1;
+        st.stats.lastAt = Date.now();
+        if (outcome === "truncated") {
+          st.stats.truncated += 1;
+          await log("hana-advisor-mode: 顾问回复被输出上限截断，可调大 maxWords 或换模型");
+        }
+        recordAdvisorCall(st, "delivery", result, outcome);
+        d.lastOutcome = outcome;
+
+        if (outcome === "no_concerns") {
+          st.stats.silent += 1;
+          d.lastObjectKey = branch.objectKey;
+          if (cfg.debug) await log("hana-advisor-mode debug: delivery silent");
+          return;
+        }
+
+        // 送之前再确认一次：用户请求没有变（稳定条目 + 用户消息条数）。
+        let nowBranch;
         try {
           const { entries, leafId } = await readSessionEntries(session);
-          nowCount = userMessageCount(linearizeEntries(entries, leafId));
+          nowBranch = analyzeDeliveryBranch(linearizeEntries(entries, leafId));
         } catch (error) {
           st.stats.dropped += 1;
+          d.lastOutcome = "dropped";
+          d.lastObjectKey = branch.objectKey;
           await log(`hana-advisor-mode: 交付前建议送出前读会话失败，这次建议作废：${reasonOf(error)}`);
           return;
         }
-        if (nowCount !== userCount) {
+        if (nowBranch.userCount !== branch.userCount || nowBranch.requestKey !== branch.requestKey) {
           st.stats.dropped += 1;
+          d.lastOutcome = "dropped";
+          d.lastObjectKey = branch.objectKey;
           await log("hana-advisor-mode: 交付前审阅期间用户发了新消息，这次建议作废");
           return;
         }
@@ -757,13 +1122,27 @@ export default defineApp(async (sdk) => {
           });
         } catch (error) {
           st.stats.dropped += 1;
+          d.lastOutcome = "dropped";
+          d.lastObjectKey = branch.objectKey;
           await log(`hana-advisor-mode: 核对会话状态失败，交付前建议没有送出：${reasonOf(error)}`);
           return;
         }
         const queued = typeof status?.pendingMessageCount === "number" && status.pendingMessageCount > 0;
         if (status?.isStreaming !== false || status?.isCompacting === true || queued) {
           st.stats.dropped += 1;
+          d.lastOutcome = "dropped";
+          d.lastObjectKey = branch.objectKey;
           await log(`hana-advisor-mode: 会话不空闲（streaming=${status?.isStreaming} compacting=${status?.isCompacting === true} pending=${queued}），交付前建议没有送出`);
+          return;
+        }
+
+        const content = buildDeliveryText(result.text);
+        // 发送前回读：同一内容已经在本分支里（例如上次回包超时但已落盘、分支回退后重现），不重复投递。
+        if (await deliveryLanded(session, content)) {
+          st.stats.delivered += 1;
+          d.lastOutcome = "delivered_existing";
+          d.lastObjectKey = branch.objectKey;
+          await log("hana-advisor-mode: 会话里已有这条交付前顾问消息，按已回传计，不重复投递");
           return;
         }
 
@@ -771,7 +1150,7 @@ export default defineApp(async (sdk) => {
           ...(session.sessionPath ? { sessionPath: session.sessionPath } : { sessionId: session.sessionId }),
           scope: "all",
           customType: DELIVERY_CUSTOM_TYPE,
-          content: buildDeliveryText(result.text),
+          content,
           display: true,
           triggerTurn: true,
         };
@@ -783,6 +1162,8 @@ export default defineApp(async (sdk) => {
           // 调用先报超时，但消息通常已经落盘并起了回合。回读会话确认，落盘了就算已回传。
           if (await deliveryLanded(session, payload.content)) {
             st.stats.delivered += 1;
+            d.lastOutcome = "delivered_existing";
+            d.lastObjectKey = branch.objectKey;
             await log(`hana-advisor-mode: send-custom 回包失败（${reasonOf(error)}），但会话里已有这条顾问消息，按已回传计`);
             sent = { ok: true, mode: null, entryId: null, recovered: true };
           } else {
@@ -791,6 +1172,8 @@ export default defineApp(async (sdk) => {
         }
         if (sent?.ok) {
           if (!sent.recovered) st.stats.delivered += 1;
+          d.lastObjectKey = branch.objectKey;
+          if (!sent.recovered) d.lastOutcome = "advised";
           if (sent.mode && sent.mode !== "triggerTurn") {
             // 核对空闲到真正写回之间会话又忙起来了：宿主的 send-custom 会把它排成 followUp/steer 进当前回合。
             await log(`hana-advisor-mode: 会话在核对后转为忙碌，交付前建议以 ${sent.mode} 方式进入当前回合`);
@@ -798,10 +1181,19 @@ export default defineApp(async (sdk) => {
           if (cfg.debug) await log(`hana-advisor-mode debug: delivery sent mode=${sent.mode ?? "?"}`);
         } else {
           st.stats.dropped += 1;
+          d.lastObjectKey = branch.objectKey;
+          d.lastOutcome = "dropped";
           await log(`hana-advisor-mode: 交付前建议没有送进会话（mode=${sent?.mode ?? "?"}）`);
         }
       } catch (error) {
+        st.delivery.lastOutcome = "provider_error";
         st.stats.errors += 1;
+        recordAdvisorCall(
+          st,
+          "delivery",
+          { outcome: "provider_error", model: "", usage: null, usageKnown: false, elapsedMs: Date.now() - startedAt, error: reasonOf(error) },
+          "provider_error",
+        );
         await log(`hana-advisor-mode: 交付前审阅失败，放行：${reasonOf(error)}`);
       } finally {
         st.deliveryReviewing = false;
@@ -811,15 +1203,16 @@ export default defineApp(async (sdk) => {
     })();
   }
 
-  /** 回读会话，看这条顾问消息是否已经落盘（custom_message 条目，宿主给 customType 加了 app:<id>/ 前缀）。 */
+  /** 回读会话，看这条顾问消息是否已经在本分支落盘（只认本 App 可信来源的 custom_message）。 */
   async function deliveryLanded(session, content) {
     try {
-      const { entries } = await readSessionEntries(session);
-      return entries.some(
-        (entry) =>
-          entry?.type === "custom_message" &&
-          entry?.customType === `app:${APP_ID}/${DELIVERY_CUSTOM_TYPE}` &&
-          entry?.content === content,
+      const { entries, leafId } = await readSessionEntries(session);
+      const messages = linearizeEntries(entries, leafId);
+      return messages.some(
+        (message) =>
+          message?.role === "advisorReview" &&
+          message.customType === `app:${APP_ID}/${DELIVERY_CUSTOM_TYPE}` &&
+          message.content === content,
       );
     } catch {
       return false;
@@ -857,7 +1250,11 @@ export default defineApp(async (sdk) => {
     if (!sessionId && !sessionPath) return undefined;
     if (isSubagentSession(sessionPath)) return undefined;
 
-    startTurn(state.for(sessionPath || sessionId));
+    const key = sessionPath || sessionId;
+    // 换轮时取消该会话在途的顾问请求（避免旧轮请求继续消耗）；不触碰主模型回合。
+    const cancelled = cancelSessionRequests(key, "steered");
+    if (cancelled > 0) await log(`hana-advisor-mode: 新一轮开始，取消 ${cancelled} 个在途顾问请求`);
+    startTurn(state.for(key));
     void store.save();
     // 每轮开始重读一次设置：到了这里应用设置表肯定已登记，切模式后的第一个新轮就能纠正。
     void reconcileAdvisorTool();
@@ -917,7 +1314,7 @@ export default defineApp(async (sdk) => {
           const s = row.stats;
           const tail = row.sessionId.split(/[\\/]/).pop() || row.sessionId;
           const label = tail.length > 28 ? `${tail.slice(0, 28)}…` : tail;
-          return `${label}  工具 ${row.toolCount}  审阅 ${s.reviews}  追加 ${s.injected}  静默 ${s.silent}  问诊 ${s.consults}  交付 ${s.deliveries}  回传 ${s.delivered}  失败 ${s.errors}  跳过 ${s.skipped}  丢弃 ${s.dropped}  待发 ${row.pending}  轮次 ${s.turns}`;
+          return `${label}  工具 ${row.toolCount}  审阅 ${s.reviews}  追加 ${s.injected}  静默 ${s.silent}  问诊 ${s.consults}  交付 ${s.deliveries}  回传 ${s.delivered}  失败 ${s.errors}  跳过 ${s.skipped}  丢弃 ${s.dropped}  待发 ${row.pending}  轮次 ${s.turns}  截断 ${s.truncated}  超时 ${s.timeouts}  取消 ${s.cancelled}`;
         });
         return [head, ...lines].join("\n");
       },

@@ -1,4 +1,5 @@
 import { hana } from "./sdk.js";
+import { renderMarkdown } from "./markdown.js";
 
 const CARD = document.getElementById("card");
 const STATUS = document.getElementById("startup-status");
@@ -10,6 +11,26 @@ const LATEST_KEY = "advice:latest";
 const sessionKey = (sessionId) => `advice:session:${sessionId}`;
 const ADVICE_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const COLLAPSED_LINES = 3;
+const OUTCOME_LABELS = {
+  advice: "已返回",
+  ok: "已返回",
+  truncated: "已截断",
+  no_concerns: "无意见",
+  silent: "无意见",
+  timed_out: "超时",
+  cancelled: "已取消",
+  steered: "被打断",
+  model_unavailable: "模型不可用",
+  context_overflow: "上下文超限",
+  provider_error: "提供方错误",
+  unknown: "未知结局",
+};
+const IMAGE_REASON_LABELS = {
+  unsupported: "模型不支持图片",
+  "unavailable-or-limit": "无法读取或超出限制",
+  "reference-only": "会话只保存图片引用",
+  partial: "部分省略",
+};
 
 let collapsed = false;
 
@@ -87,7 +108,7 @@ function render(record) {
 
   STATUS.hidden = true;
   STATUS.textContent = "";
-  BODY.textContent = record.text.trim();
+  renderMarkdown(BODY, record.text.trim());
   BODY.hidden = false;
 
   META.replaceChildren();
@@ -102,9 +123,56 @@ function render(record) {
     stamp.textContent = `时间：${time}`;
     META.append(stamp);
   }
+  if (typeof record.outcome === "string" && record.outcome) {
+    const outcome = document.createElement("span");
+    outcome.textContent = `结局：${OUTCOME_LABELS[record.outcome] || record.outcome}`;
+    META.append(outcome);
+  }
+  if (typeof record.elapsedMs === "number" && Number.isFinite(record.elapsedMs) && record.elapsedMs >= 0) {
+    const elapsed = document.createElement("span");
+    elapsed.textContent = `耗时：${(record.elapsedMs / 1000).toFixed(1)} 秒`;
+    META.append(elapsed);
+  }
+  const coverage = record.coverage && typeof record.coverage === "object" ? record.coverage : null;
+  if (coverage) {
+    const bits = [];
+    if (Number.isFinite(coverage.kept) && Number.isFinite(coverage.messages)) {
+      bits.push(`保留 ${coverage.kept}/${coverage.messages} 条`);
+      if (Number(coverage.dropped) > 0) bits.push(`省略 ${coverage.dropped} 条`);
+    }
+    if (coverage.truncated) bits.push("文本已截断");
+    if (coverage.compacted) bits.push("含宿主压缩摘要");
+    if (coverage.windowLimited) bits.push("按模型窗口估算预算");
+    if (bits.length) {
+      const node = document.createElement("span");
+      node.textContent = `覆盖：${bits.join("，")}`;
+      META.append(node);
+    }
+  }
+  const images = record.images && typeof record.images === "object" ? record.images : null;
+  if (images && Number(images.total) > 0) {
+    const node = document.createElement("span");
+    const included = Number(images.included) || 0;
+    const omitted = Number(images.omitted) || 0;
+    let text = `图片：附带 ${included} / 共 ${images.total}`;
+    if (omitted > 0) {
+      const reason = images.reason && IMAGE_REASON_LABELS[images.reason] ? `（${IMAGE_REASON_LABELS[images.reason]}）` : "";
+      text += `，省略 ${omitted}${reason}`;
+    }
+    node.textContent = text;
+    META.append(node);
+  }
   META.hidden = META.childElementCount === 0;
   updateToggle();
   scheduleHeight();
+  // 字体或图片稍后到齐时高度可能变化：再补两次上报，避免宿主留着旧高度。
+  try {
+    document.fonts?.ready?.then(scheduleHeight);
+  } catch {
+    // 字体就绪观察失败不影响渲染。
+  }
+  window.setTimeout(scheduleHeight, 80);
+  window.setTimeout(scheduleHeight, 240);
 }
 
 async function getRecord(key) {

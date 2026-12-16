@@ -92,9 +92,92 @@ h1 {
   margin: 0;
   font-size: 14px;
   line-height: 1.7;
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--text, #3b342b);
+}
+
+/* Markdown 渲染后的块元素：紧凑排版，首尾不留多余外边距，避免卡片底部出现额外空白。 */
+.body > :first-child {
+  margin-top: 0;
+}
+.body > :last-child {
+  margin-bottom: 0;
+}
+.body p {
+  margin: 0 0 8px;
+  line-height: 1.7;
+}
+.body h2,
+.body h3,
+.body h4,
+.body h5,
+.body h6 {
+  margin: 12px 0 6px;
+  line-height: 1.45;
+  font-weight: 600;
+  color: var(--text, #3b342b);
+}
+.body h2 {
+  font-size: 16px;
+}
+.body h3 {
+  font-size: 15px;
+}
+.body h4 {
+  font-size: 14px;
+}
+.body h5,
+.body h6 {
+  font-size: 13px;
+}
+.body ul,
+.body ol {
+  margin: 0 0 8px;
+  padding-left: 1.35em;
+}
+.body li {
+  margin: 0 0 4px;
+  line-height: 1.65;
+}
+.body li::marker {
+  color: var(--text-muted, #8a8174);
+}
+.body strong {
+  font-weight: 600;
+}
+.body code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Courier New", monospace;
+  font-size: 0.92em;
+  padding: 0.05em 0.3em;
+  border-radius: 4px;
+  background: var(--bg-card, rgba(59, 52, 43, 0.07));
+}
+.body pre {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border-radius: 6px;
+  background: var(--bg-card, rgba(59, 52, 43, 0.07));
+  line-height: 1.55;
+}
+.body pre code {
+  padding: 0;
+  background: transparent;
+  font-size: 0.9em;
+}
+.body blockquote {
+  margin: 0 0 8px;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid var(--border, rgba(59, 52, 43, 0.16));
+  color: var(--text-muted, #8a8174);
+}
+.body blockquote p {
+  margin: 0 0 4px;
+}
+.body hr {
+  margin: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--border, rgba(59, 52, 43, 0.12));
 }
 
 /* 收起时只显示前三行；3 × 1.7em 与行高一致。 */
