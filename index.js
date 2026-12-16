@@ -1313,21 +1313,73 @@ export default defineApp(async (sdk) => {
     };
   }
 
-  /** 等待期间在输入栏显示状态；没有 app/input.status 或调用失败时静默跳过。 */
-  async function showWaitingStatus(sessionId, text) {
-    if (!sessionId || typeof sdk.inputStatus?.set !== "function") return null;
+  /** 输入栏等待状态：等顾问时显示文案，结束时隐藏；任何失败都静默跳过，不影响审阅。 */
+  // 宿主只认清单 contributes.ui.inputStatus 里声明过的 id，且 sessionId 必须是会话清单的 sess_ id；
+  // 钩子给的 session.sessionId 是 Pi 的会话 UUID，拿它去 set 会被拒（Input status target session is unavailable），
+  // 所以按 sessionPath 从 session:list 反查 sess_ id 并缓存。
+  const hostSessionIdByPath = new Map();
+  let statusListWarned = false;
+
+  function pathKeyOf(sessionPath) {
+    return typeof sessionPath === "string" && sessionPath ? sessionPath.replace(/\//g, "\\").toLowerCase() : "";
+  }
+
+  async function loadHostSessionIds() {
+    if (typeof sdk.sessions?.list !== "function") return [];
     try {
-      await sdk.inputStatus.set({ sessionId, id: WAITING_STATUS_ID, text, visible: true });
-      return async () => {
-        try {
-          await sdk.inputStatus.remove({ sessionId, id: WAITING_STATUS_ID });
-        } catch {
-          // 清除状态失败不影响主流程。
-        }
-      };
-    } catch {
-      return null;
+      const result = await sdk.sessions.list({ scope: "all" });
+      const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
+      for (const entry of sessions) {
+        if (!entry || typeof entry.sessionId !== "string" || !entry.sessionId) continue;
+        const key = pathKeyOf(entry.path || entry.sessionPath);
+        if (key) hostSessionIdByPath.set(key, entry.sessionId);
+      }
+      return sessions;
+    } catch (error) {
+      if (!statusListWarned) {
+        statusListWarned = true;
+        await log(`hana-advisor-mode: 读取会话清单失败，输入栏状态暂不可用：${reasonOf(error)}`);
+      }
+      return [];
     }
+  }
+
+  async function resolveHostSessionId(session) {
+    const key = pathKeyOf(session?.sessionPath);
+    if (key && hostSessionIdByPath.has(key)) return hostSessionIdByPath.get(key);
+    if (typeof session?.sessionId === "string" && session.sessionId.startsWith("sess_")) {
+      if (key) hostSessionIdByPath.set(key, session.sessionId);
+      return session.sessionId;
+    }
+    if (!key) return null;
+    await loadHostSessionIds();
+    return hostSessionIdByPath.get(key) || null;
+  }
+
+  async function setInputStatus(session, text, visible) {
+    if (typeof sdk.inputStatus?.set !== "function") return false;
+    const sessionId = await resolveHostSessionId(session);
+    if (!sessionId) return false;
+    try {
+      await sdk.inputStatus.set({
+        sessionId,
+        id: WAITING_STATUS_ID,
+        ...(text ? { text } : {}),
+        visible,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 等待期间显示；返回清除函数（改回 visible:false，静态文案被隐藏）。 */
+  async function showWaitingStatus(session, text) {
+    const ok = await setInputStatus(session, text, true);
+    if (!ok) return null;
+    return async () => {
+      await setInputStatus(session, null, false);
+    };
   }
 
   /**
@@ -1439,7 +1491,7 @@ export default defineApp(async (sdk) => {
     const wait = createWaitControl(invocation, sessionRef);
     let clearWaiting = null;
     try {
-      clearWaiting = await showWaitingStatus(sessionId, "顾问审阅中");
+      clearWaiting = await showWaitingStatus(sessionRef, "顾问审阅中");
       const target = await config.resolveModel();
       if (target.error) {
         await recordSyncFailure(st, "review", "model_unavailable", target.error, startedAt, target);
@@ -1564,7 +1616,7 @@ export default defineApp(async (sdk) => {
     const wait = createWaitControl(invocation, sessionRef);
     let clearWaiting = null;
     try {
-      clearWaiting = await showWaitingStatus(sessionId, "顾问交付前审阅中");
+      clearWaiting = await showWaitingStatus(sessionRef, "顾问交付前审阅中");
       const target = await config.resolveModel();
       if (target.error) {
         await recordSyncFailure(st, "delivery", "model_unavailable", target.error, startedAt, target);
@@ -1656,6 +1708,8 @@ export default defineApp(async (sdk) => {
     if (cancelled > 0) await log(`hana-advisor-mode: 新一轮开始，取消 ${cancelled} 个在途顾问请求`);
     startTurn(state.for(key));
     void store.save();
+    // 新一轮开始时把输入栏等待状态隐藏（上轮异常中断时也不会遗留「顾问审阅中」）。
+    void setInputStatus({ sessionId, sessionPath }, null, false);
     // 每轮开始重读一次设置：到了这里应用设置表肯定已登记，切模式后的第一个新轮就能纠正。
     void reconcileAdvisorTool();
     return undefined;
@@ -1747,6 +1801,24 @@ export default defineApp(async (sdk) => {
     void refreshLedger();
   }, TOOL_SYNC_INTERVAL_MS);
   toolTimer.unref?.();
+
+  // 输入栏状态默认隐藏：装载稍后（等宿主把 App 标成 loaded）把已有会话的静态文案隐藏；
+  // 新会话在 before-start 里隐藏，等待时再显示「顾问审阅中」。
+  const hideTimer = setTimeout(() => {
+    void (async () => {
+      const sessions = await loadHostSessionIds();
+      if (typeof sdk.inputStatus?.set !== "function") return;
+      for (const entry of sessions) {
+        if (typeof entry?.sessionId !== "string" || !entry.sessionId) continue;
+        try {
+          await sdk.inputStatus.set({ sessionId: entry.sessionId, id: WAITING_STATUS_ID, visible: false });
+        } catch {
+          // 会话所属 Agent 未启用本 App 时宿主会拒；逐条跳过。
+        }
+      }
+    })();
+  }, 2000);
+  hideTimer.unref?.();
 
   await sdk.logger.info("hana-advisor-mode loaded");
 });
