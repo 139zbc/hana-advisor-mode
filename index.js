@@ -1316,35 +1316,18 @@ export default defineApp(async (sdk) => {
   /** 输入栏等待状态：等顾问时显示文案，结束时隐藏；任何失败都静默跳过，不影响审阅。 */
   // 宿主只认清单 contributes.ui.inputStatus 里声明过的 id，且 sessionId 必须是会话清单的 sess_ id；
   // 钩子给的 session.sessionId 是 Pi 的会话 UUID，拿它去 set 会被拒（Input status target session is unavailable），
-  // 所以按 sessionPath 从 session:list 反查 sess_ id 并缓存。
+  // 所以按 sessionPath 问 session:context 要清单里的 sessionId 并缓存。
   const hostSessionIdByPath = new Map();
-  let statusListWarned = false;
   let statusSetWarned = false;
 
   function pathKeyOf(sessionPath) {
     return typeof sessionPath === "string" && sessionPath ? sessionPath.replace(/\//g, "\\").toLowerCase() : "";
   }
 
-  async function loadHostSessionIds() {
-    if (typeof sdk.sessions?.list !== "function") return [];
-    try {
-      const result = await sdk.sessions.list({ scope: "all" });
-      const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
-      for (const entry of sessions) {
-        if (!entry || typeof entry.sessionId !== "string" || !entry.sessionId) continue;
-        const key = pathKeyOf(entry.path || entry.sessionPath);
-        if (key) hostSessionIdByPath.set(key, entry.sessionId);
-      }
-      return sessions;
-    } catch (error) {
-      if (!statusListWarned) {
-        statusListWarned = true;
-        await log(`hana-advisor-mode: 读取会话清单失败，输入栏状态暂不可用：${reasonOf(error)}`);
-      }
-      return [];
-    }
-  }
-
+  /**
+   * 钩子只给 Pi 的会话 UUID（不是 sess_ id），而 session:list scope=all 的投影只覆盖 home/app 两个命名空间，
+   * Code 页的会话（namespace=code）不在里面。session:context 回包带清单里的 sessionId，按 sessionPath 问它。
+   */
   async function resolveHostSessionId(session) {
     const key = pathKeyOf(session?.sessionPath);
     if (key && hostSessionIdByPath.has(key)) return hostSessionIdByPath.get(key);
@@ -1352,9 +1335,15 @@ export default defineApp(async (sdk) => {
       if (key) hostSessionIdByPath.set(key, session.sessionId);
       return session.sessionId;
     }
-    if (!key) return null;
-    await loadHostSessionIds();
-    return hostSessionIdByPath.get(key) || null;
+    if (!key || typeof sdk.sessions?.context !== "function") return null;
+    try {
+      const status = await sdk.sessions.context({ sessionPath: session.sessionPath, scope: "all" });
+      const id = typeof status?.sessionId === "string" && status.sessionId.startsWith("sess_") ? status.sessionId : null;
+      if (id) hostSessionIdByPath.set(key, id);
+      return id;
+    } catch {
+      return null;
+    }
   }
 
   async function setInputStatus(session, text, visible) {
@@ -1807,29 +1796,7 @@ export default defineApp(async (sdk) => {
   }, TOOL_SYNC_INTERVAL_MS);
   toolTimer.unref?.();
 
-  // 输入栏状态默认隐藏：装载稍后（等宿主把 App 标成 loaded）把已有会话的静态文案隐藏；
-  // 新会话在 before-start 里隐藏，等待时再显示「顾问审阅中」。
-  const hideTimer = setTimeout(() => {
-    void (async () => {
-      const sessions = await loadHostSessionIds();
-      if (typeof sdk.inputStatus?.set !== "function") return;
-      let hidden = 0;
-      let failed = 0;
-      let lastError = "";
-      for (const entry of sessions) {
-        if (typeof entry?.sessionId !== "string" || !entry.sessionId) continue;
-        try {
-          await sdk.inputStatus.set({ sessionId: entry.sessionId, id: WAITING_STATUS_ID, visible: false });
-          hidden += 1;
-        } catch (error) {
-          failed += 1;
-          lastError = reasonOf(error);
-        }
-      }
-      await note(`hana-advisor-mode: 输入栏状态初始化：会话 ${sessions.length}，隐藏 ${hidden}，失败 ${failed}${lastError ? `（${lastError}）` : ""}`);
-    })();
-  }, 2000);
-  hideTimer.unref?.();
-
+  // 输入栏状态空闲时隐藏：新会话 / 下一轮开始时在 before-start 里隐藏（以及每次等待结束后）；
+  // 没来得及隐藏的会话显示清单里的静态文案「顾问待命」。
   await sdk.logger.info("hana-advisor-mode loaded");
 });
