@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hana-advisor-mode",
   "name": "顾问模式",
-  "version": "0.12.0-early.4",
+  "version": "0.12.0-early.5",
   "entry": "index.js",
   "icon": "assets/icon.png",
   "minAppVersion": "1.6.69-beta",
@@ -59,7 +59,7 @@
           "mode": {
             "type": "string",
             "title": "介入方式",
-            "description": "按需咨询：注册 advisor 工具，主模型在四个路口调用；定期审阅：不注册 advisor 工具（主模型看不到），由后台每满 N 次工具执行自动巡检；关闭：不注册工具、不审阅、不交审。切换后几秒内生效（定时对账），用户下一条消息提交时宿主刷新工具目录。",
+            "description": "off：不调用顾问且注销 advisor 工具，常驻协议也不会启用它；ondemand：注册 advisor 工具，仅工具当前可用且已获授权时，主模型在四个时机主动调用，注册成功不保证权限获授；periodic：不注册 advisor 工具，按实际工具执行次数自动审阅，不主动咨询。切换后几秒内生效（定时对账），用户下一条消息提交时宿主刷新工具目录。",
             "enum": ["off", "ondemand", "periodic"],
             "default": "ondemand",
             "ui": { "enumLabels": ["关闭", "按需咨询", "定期审阅"] }
@@ -84,8 +84,8 @@
           },
           "reviewEverySteps": {
             "type": "number",
-            "title": "审阅间隔（次工具调用）",
-            "description": "每执行这么多次工具就送审一次。间隔别设太小，两三分钟的小任务收益很小。",
+            "title": "审阅间隔（次工具执行）",
+            "description": "按实际工具执行次数计数，不是 assistant steps：同一并行批次返回 N 条结果计 N 次，错误结果与重试导致的重新执行也计；纯文本 assistant 不计，上下文压缩不重算。计数重启后恢复，获授权的 agent-before-start 在新轮归零，无授权则按会话累计。后台每满此次数送审，意见随下一次工具结果发出；Early 同步每批最多 1 审，即使跨过多个阈值也不补发。间隔别设太小，两三分钟的小任务收益很小。",
             "default": 10
           },
           "maxWords": {
@@ -97,13 +97,13 @@
           "timeoutSec": {
             "type": "number",
             "title": "顾问超时（秒）",
-            "description": "顾问慢等于主模型慢。超时后放行。定期审阅在后台发起，不影响主模型这一步的耗时。范围 5–600 秒。",
+            "description": "顾问慢等于主模型慢。超时后放行。后台定期审阅不影响主模型这一步的耗时；Early 同步审阅运行状态为 active 时会等待顾问。范围 5–600 秒。",
             "default": 45
           },
           "contextCharBudget": {
             "type": "number",
-            "title": "送审上下文字符预算",
-            "description": "字符上限；模型目录给出 contextWindow 时还会按估算 token 扣除系统提示、输出、表头与安全余量，取两者中更小的有效预算。",
+            "title": "会话正文投影字符预算",
+            "description": "只约束会话正文投影，不含表头、当前调用关注点和顾问系统提示，因此完整输入可超过此字符数。模型目录给出 contextWindow 时，正文另受扣除系统提示、输出、表头、关注点与安全余量后的估算 token 预算约束。",
             "default": 60000
           },
           "toolResultMaxChars": {
@@ -126,13 +126,13 @@
           "deliveryReview": {
             "type": "boolean",
             "title": "交付前审阅",
-            "description": "主模型给出最终答复（没有工具调用的消息）时，后台请顾问对照用户原始需求与后续更正审阅一次；有实质意见就以顾问消息发回会话，由主模型修正或说明。每个用户请求最多 2 次有效审阅（首次 + 有新的实质工具步骤的修订复审），同一对象技术失败最多一次有界重试。需要 app/hooks.messages-post-assistant、app/sessions.manage、app/session.start-turn 三项授权；介入方式为「关闭」时不生效。",
+            "description": "未由 Early 同步钩子接管时，主模型给出最终答复（没有工具调用的消息）后，后台请顾问对照用户原始需求与后续更正审阅；有实质意见就以顾问消息发回会话，由主模型修正或说明。每个用户请求最多 2 次有效审阅（首次 + 有新的实质工具步骤的修订复审），同一对象技术失败最多一次有界重试。主模型 stream 正文可能已显示，不能保证未经审阅的正文尚未展示。需要 app/hooks.messages-post-assistant、app/sessions.manage、app/session.start-turn 三项授权；介入方式为「关闭」时不生效。",
             "default": false
           },
           "syncReview": {
             "type": "boolean",
             "title": "同步审阅（Early）",
-            "description": "Early 分支实验项：打开后，定期审阅改用 agent/pre-request 在下一步模型请求前同步等待顾问，建议由宿主持久追加进会话；交付前审阅改用 agent/before-delivery 在同一次执行内追加意见并继续修订（宿主最多 3 轮）。需要 app/hooks.agent-pre-step 授权（热补丁里两个新钩子映射到它）；旧宿主不支持时自动退回后台审阅。等待期间用输入栏状态提示（需要 app/input.status）。",
+            "description": "Early 实验项。开启且同步钩子已注册并获 app/hooks.agent-pre-step 授权时，periodic 的定期审阅在下一模型请求前等待并交付追加，ondemand 仅在开启交付前审阅时走同步交付路径；交付前审阅在同一次执行内交付修订（宿主最多 3 轮）。钩子注册不可用或明确未授权时退回后台审阅（交付前每请求最多 2 次有效审阅）；已注册但授权未确认时避免重复审阅、暂不启用后台补审，是否触发取决于宿主实际派发。介入方式为关闭时最高优先、不生效；仅钩子实际等待期间显示等待状态（需要 app/input.status）；主模型 stream 正文可能已显示，不保证未审内容尚未展示。",
             "default": false
           }
         }

@@ -23,6 +23,7 @@
           <div id="mode" class="dropdown" aria-labelledby="mode-label"></div>
         </div>
         <p id="mode-hint" class="hint"></p>
+        <p id="runtime-status" class="hint" role="status" aria-live="polite" aria-atomic="true"></p>
       </section>
 
       <section class="section">
@@ -52,7 +53,7 @@
             <input id="timeoutSec" type="number" inputmode="numeric" min="5" max="600" step="5">
           </label>
           <label class="field">
-            <span class="label">审阅间隔（次工具调用）</span>
+            <span class="label">审阅间隔（次工具执行）</span>
             <input id="reviewEverySteps" type="number" inputmode="numeric" min="1" max="500" step="1">
           </label>
           <label class="field">
@@ -60,7 +61,7 @@
             <input id="maxWords" type="number" inputmode="numeric" min="50" max="2000" step="10">
           </label>
           <label class="field">
-            <span class="label">送审上下文字符预算</span>
+            <span class="label">会话正文投影字符预算</span>
             <input id="contextCharBudget" type="number" inputmode="numeric" min="2000" max="400000" step="1000">
           </label>
           <label class="field">
@@ -72,7 +73,8 @@
             <input id="keepRecentMessages" type="number" inputmode="numeric" min="5" max="500" step="5">
           </label>
         </div>
-        <p class="hint">超时范围 5–600 秒；超时后放行，主循环继续。定期审阅在后台发起，不占主模型这一步的耗时。</p>
+        <p class="hint">字符预算只约束会话正文投影，表头和当前关注点另计；完整顾问输入可超过该字符数。模型提供上下文窗口时，另按估算 token 扣除顾问系统提示、输出、表头和关注点。</p>
+        <p class="hint">超时范围 5–600 秒；超时后放行，主循环继续。定期审阅按实际工具执行次数计数，不是 assistant steps：并行返回 N 条结果计 N 次，错误结果与重试的重新执行也计；纯文本 assistant 不计，上下文压缩不重算。后台意见随下一次工具结果发出；Early 同步开启且钩子实际已注册并获授权时，在下一步请求前阻塞等待，每批最多 1 次审阅。实际路径、注册与授权状态见上方运行状态。</p>
       </section>
 
       <section class="section">
@@ -81,14 +83,14 @@
           <input id="deliveryReview" type="checkbox">
           <span>
             <span class="check-title">交付前审阅</span>
-            <span class="check-sub">主模型给出最终答复时后台请顾问审一遍；有意见就以顾问消息发回会话。介入方式「关闭」时不生效。</span>
+            <span class="check-sub">主模型给出最终答复后请顾问审一遍：periodic 的 Early 同步实际生效时走同一次执行内交付修订（宿主最多 3 轮）；ondemand 仅在已开启本项且同步运行生效时走该同步交付路径；关闭或同步回退时走后台路径（每个用户请求最多 2 次有效审阅）。已注册但授权未确认时不贸然启用后台补审，是否触发取决于宿主实际派发。主模型 stream 正文可能已显示，不能保证未经审阅的正文尚未展示。介入方式「关闭」时不生效。</span>
           </span>
         </label>
         <label class="check">
           <input id="syncReview" type="checkbox">
           <span>
             <span class="check-title">同步审阅（Early）</span>
-            <span class="check-sub">下一步模型请求前同步等顾问，建议由宿主持久追加；交付前审阅在同一次执行内修订。需要 app/hooks.agent-pre-step 授权，旧宿主自动退回后台方式。</span>
+            <span class="check-sub">periodic 的定期审阅在同步钩子已注册且获 app/hooks.agent-pre-step 授权时，于下一步模型请求前等待并阻塞，每批最多 1 次审阅；已开启交付前审阅时同一次执行内交付修订（宿主最多 3 轮）。ondemand 不运行定期巡检，只在已开启交付前审阅时使用同步交付路径。钩子注册不可用或明确未授权时退回后台审阅；已注册但授权未确认时不贸然启用后台补审，是否触发取决于宿主实际派发。仅钩子实际等待期间显示等待状态。主模型 stream 正文可能已显示，不能保证未经审阅的正文尚未展示。</span>
           </span>
         </label>
         <label class="check">

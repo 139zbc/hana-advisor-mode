@@ -4,14 +4,124 @@ const $ = (id) => document.getElementById(id);
 
 const LEVEL_LABELS = { off: "关闭思考", minimal: "极简", low: "低", medium: "中", high: "高", xhigh: "超高" };
 const MODE_HINTS = {
-  off: "不注册 advisor 工具、不审阅、不交付前审阅。",
-  ondemand: "注册 advisor 工具，主模型在四个路口主动问诊（动手前 / 排障受阻 / 换路线前 / 交付前）。",
-  periodic: "不注册 advisor 工具（主模型看不到），由后台每满 N 次工具调用自动巡检一次。",
+  off: "不调用顾问，并注销 advisor 工具；常驻协议也不会启用它。",
+  ondemand: "注册 advisor 工具；仅工具当前可用且已获授权时，主模型在四个时机主动问诊（动手前 / 排障受阻 / 换路线前 / 交付前）。注册成功不保证权限获授。",
+  periodic: "不注册 advisor 工具，不主动咨询；按实际工具执行次数计数，不是 assistant steps。",
 };
+
+const SYNC_ACTIVE_TEXT = "同步钩子已注册且已授权，下一请求前等待";
+const SYNC_UNCONFIRMED_TEXT = "已注册但授权未确认，避免重复审阅暂不启用后台补审，本次可能未经审阅；后续事件会重新探测，可检查应用权限或手动关闭同步，让后续执行改走后台";
+const SYNC_UNKNOWN_TEXT = "同步状态未知：无法保证本次已审阅，暂不启用后台补审以避免重复；后续事件会重新探测，可检查应用权限或手动关闭同步";
+
+function syncRegistrationLabel(runtime) {
+  if (runtime?.syncHooksRegistered === true) return "已注册";
+  if (runtime?.syncHooksRegistered === false) return "注册不可用";
+  return "注册状态未知";
+}
+
+function syncAuthorizationLabel(runtime) {
+  if (runtime?.syncAuthorized === true) return "已授权";
+  if (runtime?.syncAuthorized === false) return "未授权";
+  const raw = typeof runtime?.syncAuthorization === "string" ? runtime.syncAuthorization : "";
+  return raw && raw !== "unknown" ? `未确认（${raw}）` : "未确认";
+}
+
+function syncIsActive(runtime) {
+  return runtime?.syncStatus === "active" && runtime.syncHooksRegistered === true && runtime.syncAuthorized === true;
+}
+
+function syncFallbackText(runtime) {
+  if (runtime?.fallbackReason === "hooks-not-registered" || runtime?.syncHooksRegistered === false) {
+    return "同步钩子注册不可用，退回后台审阅";
+  }
+  if (runtime?.fallbackReason === "not-authorized" || runtime?.syncAuthorized === false) {
+    return "同步钩子未授权，退回后台审阅";
+  }
+  return "同步钩子不可用，退回后台审阅";
+}
+
+/** runtime 只用于展示，不写回 config，也不包含在任何 POST patch 中。 */
+function syncRuntimeText(cfg, runtime) {
+  const independent = `同步钩子：${syncRegistrationLabel(runtime)}；授权：${syncAuthorizationLabel(runtime)}。`;
+  if (cfg.mode === "off") {
+    return `介入方式为关闭（最高优先）：不调用顾问、注销 advisor 工具，同步或后台审阅均不生效。${independent}`;
+  }
+  if (cfg.syncReview !== true) return `${independent}同步审阅运行状态：关闭。`;
+  if (!runtime || typeof runtime !== "object" || typeof runtime.syncStatus !== "string") {
+    return `${independent}${SYNC_UNKNOWN_TEXT}。`;
+  }
+  switch (runtime.syncStatus) {
+    case "off":
+      return `${independent}同步审阅运行状态：关闭。`;
+    case "active":
+      if (syncIsActive(runtime)) return `${independent}同步审阅运行状态：${SYNC_ACTIVE_TEXT}。`;
+      return `${independent}运行状态标记为 active，但注册或授权未确认；不宣称同步生效，也不贸然启用后台补审；是否触发取决于宿主实际派发。`;
+    case "fallback":
+      return `${independent}同步审阅运行状态：${syncFallbackText(runtime)}。`;
+    case "unconfirmed":
+      return `${independent}同步审阅运行状态：${SYNC_UNCONFIRMED_TEXT}。`;
+    default:
+      return `${independent}${SYNC_UNKNOWN_TEXT}。`;
+  }
+}
+
+function modeReviewPathText(cfg, runtime) {
+  if (cfg.mode === "off") return "关闭模式最高优先：同步或后台审阅均不生效。";
+  if (cfg.mode === "ondemand") {
+    if (cfg.deliveryReview !== true) {
+      return "按需咨询不运行定期巡检；交付前审阅未开启，同步审阅当前没有可接管的审阅任务。";
+    }
+    if (cfg.syncReview !== true) {
+      return "交付前审阅已开启、同步审阅关闭：走后台路径，每个请求最多 2 次有效审阅。";
+    }
+    if (syncIsActive(runtime)) {
+      return "交付前审阅已开启：同步交付路径生效，在交付时同一次执行内等待并交付修订（宿主最多 3 轮）；按需咨询不运行下一请求前的定期巡检。";
+    }
+    if (runtime?.syncStatus === "fallback") {
+      return "交付前审阅已开启：同步钩子注册不可用或未授权，交付前退回后台路径，每个请求最多 2 次有效审阅。";
+    }
+    if (runtime?.syncStatus === "unconfirmed") {
+      return "交付前审阅已开启：同步已注册但授权未确认，避免重复审阅暂不启用后台补审；是否走同步交付路径取决于宿主实际派发。";
+    }
+    return "交付前审阅已开启：同步状态尚未确认，不宣称同步或后台补审生效；实际路径取决于宿主。";
+  }
+  if (cfg.mode === "periodic") {
+    if (cfg.syncReview !== true) {
+      return "定期审阅走后台路径：意见随下一次工具结果发出，不阻塞模型请求；已开启的交付前审阅也走后台，每个请求最多 2 次有效审阅。";
+    }
+    if (syncIsActive(runtime)) {
+      return "定期审阅走同步路径：下一请求前等待并阻塞，每批最多 1 次审阅；已开启交付前审阅时同一次执行交付修订（宿主最多 3 轮）。";
+    }
+    if (runtime?.syncStatus === "fallback") {
+      return "定期审阅退回后台路径：意见随下一次工具结果发出；已开启交付前审阅时后台每个请求最多 2 次有效审阅。";
+    }
+    if (runtime?.syncStatus === "unconfirmed") {
+      return "同步已注册但授权未确认：避免重复审阅暂不启用后台补审；定期或交付前审阅是否触发取决于宿主实际派发。";
+    }
+    return "同步状态尚未确认：不宣称同步或后台补审生效；是否触发取决于宿主实际派发。";
+  }
+  return "";
+}
+
+function updateModeHint(cfg, runtime = state?.runtime) {
+  if (stateUnconfirmed) {
+    $("mode-hint").textContent = "状态未确认：显示最后确认的设置，请稍后重新打开设置页核实。";
+    const runtimeNode = $("runtime-status");
+    if (runtimeNode) runtimeNode.textContent = "状态未确认，无法确认当前运行方式。";
+    return;
+  }
+  const base = MODE_HINTS[cfg.mode] || "";
+  const path = modeReviewPathText(cfg, runtime);
+  $("mode-hint").textContent = [base, path].filter(Boolean).join(" ");
+  const runtimeNode = $("runtime-status");
+  if (runtimeNode) runtimeNode.textContent = syncRuntimeText(cfg, runtime);
+}
 const NUMERIC_KEYS = ["timeoutSec", "reviewEverySteps", "maxWords", "contextCharBudget", "toolResultMaxChars", "keepRecentMessages"];
 const CHEVRON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 let state = null;
+let confirmedState = null;
+let stateUnconfirmed = false;
 let pendingPatch = null;
 let saving = false;
 let toastTimer = 0;
@@ -250,7 +360,7 @@ function renderAll() {
       { value: "periodic", label: "定期审阅" },
     ],
   });
-  $("mode-hint").textContent = MODE_HINTS[cfg.mode] || "";
+  updateModeHint(cfg, state.runtime);
 
   // 供应商
   const providers = [...new Set(state.models.map((model) => model.provider))];
@@ -358,12 +468,26 @@ async function drain() {
     setStatus("保存中…");
     try {
       const next = await request("POST", patch);
-      state = { ...state, ...next, config: next.config };
+      // runtime 只保存在 state.runtime 供展示，不写进 config，也不随设置 POST 提交。
+      confirmedState = { ...state, ...next, config: { ...next.config }, runtime: next.runtime ?? state.runtime };
+      stateUnconfirmed = false;
+      state = { ...confirmedState, config: { ...confirmedState.config, ...pendingPatch } };
       renderAll();
       setStatus(`已保存 ${clock()}`, "ok");
       showToast("已自动保存");
     } catch (error) {
-      const message = `保存失败：${error instanceof Error ? error.message : String(error)}`;
+      let message = `保存失败：${error instanceof Error ? error.message : String(error)}`;
+      try {
+        const next = await request("GET");
+        confirmedState = { ...state, ...next, config: { ...next.config }, runtime: next.runtime };
+        stateUnconfirmed = false;
+        message += "；已回读当前设置";
+      } catch {
+        stateUnconfirmed = true;
+        message += "；状态未确认，已撤回至最后确认的设置";
+      }
+      state = { ...confirmedState, config: { ...confirmedState.config, ...pendingPatch } };
+      renderAll();
       setStatus(message, "err");
       showToast(message, "err");
     }
@@ -395,7 +519,7 @@ function onModelChange(id) {
 function bind() {
   createDropdown($("mode"), (mode) => {
     state.config = { ...state.config, mode };
-    $("mode-hint").textContent = MODE_HINTS[mode] || "";
+    updateModeHint(state.config, state.runtime);
     renderAll();
     queueSave({ mode });
   });
@@ -498,6 +622,8 @@ async function main() {
 
   try {
     state = await request("GET");
+    confirmedState = { ...state, config: { ...state.config } };
+    stateUnconfirmed = false;
   } catch (error) {
     $("fatal").hidden = false;
     $("fatal").textContent = `读取设置失败：${error instanceof Error ? error.message : String(error)}。确认应用已加载后重新打开设置页。`;
