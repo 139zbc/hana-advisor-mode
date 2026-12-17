@@ -17,7 +17,11 @@ const OUTCOME_LABELS = {
   provider_error: "提供方错误",
   unknown: "未知结局",
   error: "失败",
+  skipped_duplicate: "重复跳过",
+  retry_exhausted: "重试已达上限",
+  not_triggered: "未触发",
 };
+const LAST_STATUS_LABELS = { completed: "已完成", incomplete: "未完成", cancelled: "已取消", skipped: "已跳过" };
 
 const $ = (id) => document.getElementById(id);
 const BOARD = $("board");
@@ -95,7 +99,7 @@ function showStatus(text) {
 
 function summarizeOutcomes(attempts) {
   const byOutcome = attempts?.byOutcome && typeof attempts.byOutcome === "object" ? attempts.byOutcome : {};
-  const result = { total: 0, returned: 0, silent: 0, truncated: 0, timedOut: 0, failed: 0, cancelled: 0 };
+  const result = { total: 0, returned: 0, silent: 0, truncated: 0, timedOut: 0, failed: 0, cancelled: 0, skipped: 0 };
   for (const [key, value] of Object.entries(byOutcome)) {
     const count = typeof value === "number" && value > 0 ? Math.round(value) : 0;
     if (!count) continue;
@@ -104,6 +108,7 @@ function summarizeOutcomes(attempts) {
     else if (key === "truncated") result.truncated += count;
     else if (key === "timed_out") result.timedOut += count;
     else if (key === "cancelled" || key === "steered") result.cancelled += count;
+    else if (key === "skipped_duplicate" || key === "retry_exhausted" || key === "not_triggered") result.skipped += count;
     else result.failed += count;
   }
   result.total = typeof attempts?.total === "number" && attempts.total > 0 ? Math.round(attempts.total) : 0;
@@ -139,6 +144,19 @@ function part(label, value, extraClass) {
   const node = el("div", `part${extraClass ? ` ${extraClass}` : ""}`);
   node.append(el("div", "part-label", label), el("div", "part-value", value));
   return node;
+}
+
+function formatLastResults(lastResults) {
+  if (!lastResults || typeof lastResults !== "object") return "";
+  const label = (kind) => {
+    const item = lastResults[kind];
+    if (!item || typeof item.outcome !== "string") return "—";
+    const status = LAST_STATUS_LABELS[item.status] || item.status || "未知";
+    const outcome = OUTCOME_LABELS[item.outcome] || item.outcome;
+    const detail = item.error || (item.status === "skipped" ? item.reason : null);
+    return `${status}·${outcome}${detail ? `（${String(detail).slice(0, 60)}）` : ""}`;
+  };
+  return `最近结构化结果：定期 ${label("review")}｜交付 ${label("delivery")}｜咨询 ${label("consult")}`;
 }
 
 function renderSessions(snapshot) {
@@ -210,6 +228,8 @@ function renderSessions(snapshot) {
     } else if (l.error) {
       box.append(el("div", "session-unavailable", `账本：${l.error}`));
     }
+    const lastLine = formatLastResults(row.lastResults);
+    if (lastLine) box.append(el("div", "session-unavailable", lastLine));
     container.append(box);
   }
   $("sessions-section").hidden = false;
@@ -270,6 +290,7 @@ function render(snapshot) {
   if (outcomes.timedOut) outcomeBits.push(`超时 ${tokens(outcomes.timedOut)}`);
   if (outcomes.failed) outcomeBits.push(`失败 ${tokens(outcomes.failed)}`);
   if (outcomes.cancelled) outcomeBits.push(`取消/打断 ${tokens(outcomes.cancelled)}`);
+  if (outcomes.skipped) outcomeBits.push(`策略跳过 ${tokens(outcomes.skipped)}`);
   $("tile-calls-sub").textContent = `${outcomeBits.join(" · ")} · 今日已返回 ${tokens(today?.calls)} 次`;
   $("tile-tokens").textContent = tokens(total.totalTokens);
   const unknownPart = Number(total.unknownUsageCalls) > 0 ? ` · 用量未知 ${Number(total.unknownUsageCalls)} 次` : "";

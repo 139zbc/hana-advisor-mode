@@ -74,6 +74,17 @@
           </label>
         </div>
         <p class="hint">字符预算只约束会话正文投影，表头和当前关注点另计；完整顾问输入可超过该字符数。模型提供上下文窗口时，另按估算 token 扣除顾问系统提示、输出、表头和关注点。</p>
+        <div class="grid grid-2">
+          <label class="field">
+            <span class="label">单轮 token 软预算（0 禁用）</span>
+            <input id="turnTokenBudget" type="number" inputmode="numeric" min="0" max="10000000" step="1000">
+          </label>
+          <label class="field">
+            <span class="label">会话 token 软预算（0 禁用）</span>
+            <input id="sessionTokenBudget" type="number" inputmode="numeric" min="0" max="100000000" step="10000">
+          </label>
+        </div>
+        <p class="hint">token 软预算只告警、不跳过审阅（含按需人工咨询），与货币成本分开计量；有调用未返回 usage 时标为预算用量未知，不当 0 或通过。同一轮次内相同送审上下文按类型去重：成功最多 1 次，技术失败最多重试 1 次；取消不缓存为通过。</p>
         <p class="hint">超时范围 5–600 秒；超时后放行，主循环继续。定期审阅按实际工具执行次数计数，不是 assistant steps：并行返回 N 条结果计 N 次，错误结果与重试的重新执行也计；纯文本 assistant 不计，上下文压缩不重算。后台意见随下一次工具结果发出；Early 同步开启且钩子实际已注册并获授权时，在下一步请求前阻塞等待，每批最多 1 次审阅。实际路径、注册与授权状态见上方运行状态。</p>
       </section>
 

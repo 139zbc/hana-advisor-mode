@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hana-advisor-mode",
   "name": "顾问模式",
-  "version": "0.12.0-early.5",
+  "version": "0.12.0-early.7",
   "entry": "index.js",
   "icon": "assets/icon.png",
   "minAppVersion": "1.6.69-beta",
@@ -105,6 +105,18 @@
             "title": "会话正文投影字符预算",
             "description": "只约束会话正文投影，不含表头、当前调用关注点和顾问系统提示，因此完整输入可超过此字符数。模型目录给出 contextWindow 时，正文另受扣除系统提示、输出、表头、关注点与安全余量后的估算 token 预算约束。",
             "default": 60000
+          },
+          "turnTokenBudget": {
+            "type": "number",
+            "title": "单轮 token 软预算",
+            "description": "顾问用量按 token 计的软预算（与会话总预算分开，也与货币成本无关）：同一轮次内已知顾问 token 达到或超过此值只记告警并附在结果/统计里，不跳过审阅（含按需人工咨询）。有调用未返回 usage 时标为用量未知，不当 0 或通过。0 表示禁用。范围 0–10000000，默认 100000。",
+            "default": 100000
+          },
+          "sessionTokenBudget": {
+            "type": "number",
+            "title": "会话 token 软预算",
+            "description": "同一会话累计顾问 token 的软预算：达到或超过只记告警，不跳过审阅；有调用未返回 usage 时标为用量未知。0 表示禁用。范围 0–100000000，默认 1000000。",
+            "default": 1000000
           },
           "toolResultMaxChars": {
             "type": "number",
