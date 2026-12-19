@@ -357,6 +357,42 @@ function createDropdown(host, onChange) {
   return api;
 }
 
+/** 宿主 1.6.73 的 App provider 约束；只用于 provider，不校验模型 id（模型 id 允许 "/" 等字符）。 */
+const PROVIDER_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function providerUnavailableReason(provider) {
+  if (typeof provider !== "string" || provider === "") return "";
+  if (provider.length > 128) return `长度 ${provider.length} 超过 128 个字符`;
+  if (!PROVIDER_PATTERN.test(provider)) return "含有宿主不接受的字符";
+  return "";
+}
+
+function providerOption(provider) {
+  const reason = providerUnavailableReason(provider);
+  if (!reason) return { value: provider, label: provider };
+  return { value: provider, label: provider, sub: `不可用：${reason}`, tag: "不可用" };
+}
+
+function providerChoices(models, selectedProvider) {
+  const providers = [...new Set(models.map((model) => model.provider))];
+  if (selectedProvider && !providers.includes(selectedProvider)) providers.push(selectedProvider);
+  const selectedListed = Boolean(selectedProvider) && providers.includes(selectedProvider);
+  return {
+    providers,
+    value: selectedListed ? selectedProvider : "",
+    options: [
+      ...(selectedListed ? [] : [{ value: "", label: "（请选择供应商）", placeholder: true }]),
+      ...providers.map(providerOption),
+    ],
+  };
+}
+
+function providerWarningText(provider) {
+  const reason = providerUnavailableReason(provider);
+  if (!reason) return "";
+  return `已保存的顾问 Provider「${provider}」不可用：${reason}。宿主只接受 1–128 位 ASCII 字母、数字、下划线、点、冒号或连字符；请在供应商下拉里换用合法标识（可用 /advisor_models 查看可选项），当前值会保留，不会自动改写或换供应商。`;
+}
+
 /** 按 state.config 重画三个下拉与数值输入（不重建整个 DOM）。 */
 function renderAll() {
   const cfg = state.config;
@@ -372,18 +408,11 @@ function renderAll() {
   updateModeHint(cfg, state.runtime);
 
   // 供应商
-  const providers = [...new Set(state.models.map((model) => model.provider))];
-  if (cfg.advisorProvider && !providers.includes(cfg.advisorProvider)) providers.push(cfg.advisorProvider);
-  if (!providers.length) {
+  const providerView = providerChoices(state.models, cfg.advisorProvider);
+  if (!providerView.providers.length) {
     dropdowns.provider.set({ options: [{ value: "", label: "（目录为空）", placeholder: true }], value: "", disabled: true });
   } else {
-    dropdowns.provider.set({
-      value: providers.includes(cfg.advisorProvider) ? cfg.advisorProvider : "",
-      options: [
-        ...(providers.includes(cfg.advisorProvider) ? [] : [{ value: "", label: "（请选择供应商）", placeholder: true }]),
-        ...providers.map((provider) => ({ value: provider, label: provider })),
-      ],
-    });
+    dropdowns.provider.set({ value: providerView.value, options: providerView.options });
   }
   const provider = dropdowns.provider.value();
 
@@ -439,6 +468,11 @@ function renderAll() {
     warn = true;
   } else if (!state.models.length) {
     hints.push("模型目录是空的。先在模型设置里配置供应商。");
+    warn = true;
+  }
+  const providerUnavailable = providerWarningText(cfg.advisorProvider);
+  if (providerUnavailable) {
+    hints.push(providerUnavailable);
     warn = true;
   }
   if (modelMissing) {

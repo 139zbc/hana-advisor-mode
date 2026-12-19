@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { defineApp } from "./sdk/app-contract/server-client.js";
 import { askAdvisor, isAnsweredOutcome, isFailureOutcome } from "./lib/advisor.js";
-import { createConfigReader, effectiveHookTimeoutMs, normalizeReviewPolicy, reasonOf, resolveHookBudget, SESSION_TOKEN_BUDGET_MAX, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN, TURN_TOKEN_BUDGET_MAX } from "./lib/config.js";
+import { createConfigReader, effectiveHookTimeoutMs, isValidAdvisorProvider, normalizeReviewPolicy, reasonOf, resolveHookBudget, SESSION_TOKEN_BUDGET_MAX, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN, TURN_TOKEN_BUDGET_MAX } from "./lib/config.js";
 import {
   analyzeDeliveryBranch,
   assistantTextOf,
@@ -483,8 +483,10 @@ export default defineApp(async (sdk) => {
     }
   }
 
-  async function runAdvisor({ cfg, target, systemPrompt, prompt, images = [], callToken, signal }) {
-    return await askAdvisor(sdk, {
+  async function runAdvisor({ st, phase, cfg, target, systemPrompt, prompt, images = [], callToken, signal }) {
+    // 捕获发起时的轮次，迟到的请求只更新原轮和会话累计。
+    const buckets = { advisorUsage: st.advisorUsage, turnUsage: st.turnUsage };
+    const result = await askAdvisor(sdk, {
       cfg,
       model: target,
       systemPrompt,
@@ -493,6 +495,17 @@ export default defineApp(async (sdk) => {
       signal,
       callToken,
     });
+    if (result.started) {
+      if (result.usageKnown || isAnsweredOutcome(result.outcome)) {
+        recordSessionAdvisorUsage(buckets, result.usage, result.elapsedMs, { unknown: !result.usageKnown });
+      } else {
+        markSessionAdvisorUsageUnknown(buckets, result.elapsedMs);
+      }
+      result.budget = evaluateBudget(buckets, cfg);
+      result.budget.currentUsageKnown = result.usageKnown;
+      await noteBudget(st, result.budget, phase);
+    }
+    return result;
   }
 
   /**
@@ -648,7 +661,7 @@ export default defineApp(async (sdk) => {
       if (budget.status === "warning") {
         st.stats.budgetWarnings += 1;
         await log(`hana-advisor-mode: token 软预算告警（${phase}）：${describeTokenBudget(budget)}；只告警，不跳过本次审阅`);
-      } else if (budget.status === "unknown") {
+      } else if (budget.status === "unknown" && !budget.currentUsageKnown) {
         st.stats.budgetUnknown += 1;
         await log(`hana-advisor-mode: token 预算用量未知（${phase}）：${describeTokenBudget(budget)}；不当 0 也不当作通过`);
       }
@@ -785,7 +798,7 @@ export default defineApp(async (sdk) => {
         let settledOutcome = null;
         let saved = null;
 
-        const fail = async (outcome, reason, settlement = null, budget = null, called = false) => {
+        const fail = async (outcome, reason, settlement = null, budget = null) => {
           st.stats.errors += 1;
           st.stats.lastAt = Date.now();
           if (outcome === "timed_out") st.stats.timeouts += 1;
@@ -799,7 +812,7 @@ export default defineApp(async (sdk) => {
             model: "",
             error: reason,
           };
-          recordAdvisorCall(st, "consult", record, outcome, { called });
+          recordAdvisorCall("consult", record, outcome);
           structuredResult(st, "consult", { outcome, elapsedMs: record.elapsedMs, model: record.model || "", error: reason, budget }, turn);
           void store.save();
           await log(`hana-advisor-mode: 按需咨询失败（${outcome}）：${reason}`);
@@ -883,7 +896,6 @@ export default defineApp(async (sdk) => {
             });
           }
           claim = decision.claim;
-          budget = evaluateBudget(st, cfg);
           // 总时限/换轮可能在读会话或评估预算期间已经到点：调用前再查一次，避免超时后仍发起模型调用。
           if (lifecycle.aborted()) {
             const abortedOutcome = lifecycle.outcome();
@@ -898,6 +910,7 @@ export default defineApp(async (sdk) => {
 
           advisorCalled = true;
           result = await runAdvisor({
+            st, phase: "按需咨询",
             target,
             cfg,
             systemPrompt: input.systemPrompt,
@@ -906,13 +919,12 @@ export default defineApp(async (sdk) => {
             callToken: args?.context?.callToken,
             signal: lifecycle.signal,
           });
-          // 预算告警/未知按实际发起模型流的尝试记：预中止（started=false）零模型调用不计。
-          if (result.started) await noteBudget(st, budget, "按需咨询");
+          budget = result.budget ?? null;
 
           if (!validateConfig(cfg)) {
             const outcome = lifecycle.aborted() ? lifecycle.outcome() : "cancelled";
             finishClaim(outcome);
-            return fail(outcome, "顾问设置已变更，本次顾问调用取消，建议作废", result, budget, result.started);
+            return fail(outcome, "顾问设置已变更，本次顾问调用取消，建议作废", result, budget);
           }
           const rawOutcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
           // 迟到/过期结果不提交：生命周期已中止，或新一轮已开始。
@@ -920,7 +932,7 @@ export default defineApp(async (sdk) => {
           const outcome = lateOutcome || rawOutcome;
           if (!isAnsweredOutcome(outcome)) {
             finishClaim(outcome, outcome === rawOutcome ? result.error : outcomeReasonText(outcome, lifecycle.deadlineMs));
-            return fail(outcome, lateOutcome ? outcomeReasonText(outcome, lifecycle.deadlineMs) : failureText(outcome, result), result, budget, result.started);
+            return fail(outcome, lateOutcome ? outcomeReasonText(outcome, lifecycle.deadlineMs) : failureText(outcome, result), result, budget);
           }
 
           // 先写卡片快照，再在提交前复查轮次/信号：存储等待期间换轮或中止时，迟到建议不返回给主模型。
@@ -942,13 +954,13 @@ export default defineApp(async (sdk) => {
           const finalOutcome = lateAfterStorage || outcome;
           finishClaim(finalOutcome, lateAfterStorage ? outcomeReasonText(finalOutcome, lifecycle.deadlineMs) : null);
           if (lateAfterStorage) {
-            return fail(finalOutcome, outcomeReasonText(finalOutcome, lifecycle.deadlineMs), result, budget, result.started);
+            return fail(finalOutcome, outcomeReasonText(finalOutcome, lifecycle.deadlineMs), result, budget);
           }
 
           st.stats.consults += 1;
           st.stats.lastAt = Date.now();
           if (finalOutcome === "truncated") st.stats.truncated += 1;
-          recordAdvisorCall(st, "consult", result, finalOutcome);
+          recordAdvisorCall("consult", result, finalOutcome);
           structuredResult(st, "consult", {
             outcome: finalOutcome,
             elapsedMs: result.elapsedMs,
@@ -986,7 +998,7 @@ export default defineApp(async (sdk) => {
             const outcome = late || (called ? "provider_error" : "unknown");
             const failReason = late ? outcomeReasonText(late, lifecycle.deadlineMs) : `顾问执行异常：${reason}`;
             try {
-              return await fail(outcome, failReason, result && called ? result : null, budget, called);
+              return await fail(outcome, failReason, result && called ? result : null, budget);
             } catch {
               return textResult(`顾问暂不可用：${escapeQuotedText(failReason)}。${KEEP_GOING}`, {
                 error: failReason,
@@ -1278,8 +1290,8 @@ export default defineApp(async (sdk) => {
   let snapshotWriting = null;
   let snapshotDirty = false;
 
-  /** 记一次顾问尝试（含失败）：进全局用量/尝试结局、会话用量（仅已返回）、落盘并刷新看板快照。 */
-  function recordAdvisorCall(st, kind, result, outcome = "advice", { called = false } = {}) {
+  /** 记录全局尝试结局并刷新看板。会话预算已在模型流返回时结算一次。 */
+  function recordAdvisorCall(kind, result, outcome = "advice") {
     const answered = isAnsweredOutcome(outcome);
     const usageKnown = result?.usageKnown === true && result?.usage && typeof result.usage === "object";
     usage.record({
@@ -1289,12 +1301,6 @@ export default defineApp(async (sdk) => {
       elapsedMs: result?.elapsedMs,
       outcome,
     });
-    if (st && answered) {
-      recordSessionAdvisorUsage(st, usageKnown ? result.usage : null, result?.elapsedMs, { unknown: !usageKnown });
-    } else if (st && called) {
-      // 实际调用了顾问模型但失败（无 usage）：预算用量标为未知，不当作 0 也不当作通过。
-      markSessionAdvisorUsageUnknown(st, result?.elapsedMs);
-    }
     void persistBeforePublish();
     // 账本还没拉过（启动时没有会话，或上次被拒后没重试）：趁这次调用把对比数字补上。
     if (ledgerState.status === "idle") void refreshLedger({ force: true });
@@ -1471,7 +1477,7 @@ export default defineApp(async (sdk) => {
         claim = null;
         releaseOwnAttempt(st, { turn, kind: "review", contextHash, claim: own }, error);
       };
-      const recordFailure = async (outcome, reason, settlement = null, target = null, budget = null, called = false) => {
+      const recordFailure = async (outcome, reason, settlement = null, target = null, budget = null) => {
         if (outcome === "timed_out") st.stats.timeouts += 1;
         if (outcome === "cancelled" || outcome === "steered") {
           st.stats.cancelled += 1;
@@ -1488,7 +1494,7 @@ export default defineApp(async (sdk) => {
           model: targetModel(target),
           error: reason,
         };
-        recordAdvisorCall(st, "review", record, outcome, { called });
+        recordAdvisorCall("review", record, outcome);
         structuredResult(st, "review", { outcome, elapsedMs: record.elapsedMs, model: record.model || targetModel(target), error: reason, budget }, turn);
         // 安全回传主模型未审状态：技术失败/超时（非取消、非打断）且仍属同一轮时，下一次工具结果附未完成提示。
         if (validateConfig(cfg) && outcome !== "cancelled" && outcome !== "steered" && st.turn === turn) {
@@ -1565,7 +1571,6 @@ export default defineApp(async (sdk) => {
           return;
         }
         claim = decision.claim;
-        budget = evaluateBudget(st, cfg);
 
         if (!validateConfig(cfg)) {
           dropClaim("设置未确认或已变更，暂停审阅");
@@ -1573,6 +1578,7 @@ export default defineApp(async (sdk) => {
         }
         advisorCalled = true;
         result = await runAdvisor({
+          st, phase: "定期审阅",
           target,
           cfg,
           systemPrompt: input.systemPrompt,
@@ -1580,15 +1586,14 @@ export default defineApp(async (sdk) => {
           images: input.images,
           signal: lifecycle.signal,
         });
-        // 预算告警/未知按实际发起模型流的尝试记（重试也各计一次；预中止零模型调用不计）。
-        if (result.started) await noteBudget(st, budget, "定期审阅");
+        budget = result.budget ?? null;
         const rawOutcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
         const lateOutcome = lifecycle.aborted() ? lifecycle.outcome() : st.turn !== turn ? "steered" : null;
         const outcome = lateOutcome || rawOutcome;
         finishClaim(outcome, outcome === rawOutcome ? result.error : outcomeReasonText(outcome, lifecycle.deadlineMs));
         if (!isAnsweredOutcome(outcome)) {
           const reason = lateOutcome ? outcomeReasonText(lateOutcome, lifecycle.deadlineMs) : failureText(outcome, result);
-          await recordFailure(outcome, reason, { ...result, outcome }, target, budget, result.started);
+          await recordFailure(outcome, reason, { ...result, outcome }, target, budget);
           return;
         }
 
@@ -1598,7 +1603,7 @@ export default defineApp(async (sdk) => {
           st.stats.truncated += 1;
           await log("hana-advisor-mode: 顾问回复被输出上限截断，可调大 maxWords 或换模型");
         }
-        recordAdvisorCall(st, "review", result, outcome);
+        recordAdvisorCall("review", result, outcome);
         structuredResult(st, "review", { outcome, elapsedMs: result.elapsedMs, model: result.model || targetModel(target), error: null, budget }, turn);
         // 后续审阅已完成：之前一次失败留下的未审提示不再回传（已过时）。
         if (st.pendingNotice) st.pendingNotice = null;
@@ -1638,11 +1643,9 @@ export default defineApp(async (sdk) => {
               if (caughtOutcome === "timed_out") st.stats.timeouts += 1;
             }
             recordAdvisorCall(
-              st,
               "review",
               { outcome: caughtOutcome, text: "", usage: null, usageKnown: false, elapsedMs: Date.now() - startedAt, model: targetModel(target), error: caughtReason },
               caughtOutcome,
-              { called },
             );
             structuredResult(st, "review", { outcome: caughtOutcome, elapsedMs: Date.now() - startedAt, model: targetModel(target), error: caughtReason, budget }, turn);
             if (validateConfig(cfg) && !cancelled && st.turn === turn) {
@@ -1858,9 +1861,8 @@ export default defineApp(async (sdk) => {
     const untrack = sessionKey ? trackRequest(sessionKey, lifecycle.controller) : () => {};
     const stopPoll = () => wait.dispose();
     void (async () => {
-      let advisorCalled = false;
       let budget = null;
-      const failDelivery = async (outcome, reason, { model = "", budget = null, record = null, called = false } = {}) => {
+      const failDelivery = async (outcome, reason, { model = "", budget = null, record = null } = {}) => {
         if (outcome === "timed_out") st.stats.timeouts += 1;
         if (outcome === "cancelled" || outcome === "steered") {
           st.stats.cancelled += 1;
@@ -1870,7 +1872,7 @@ export default defineApp(async (sdk) => {
         }
         const elapsedMs = record?.elapsedMs ?? Date.now() - startedAt;
         const call = record || { outcome, text: "", model, usage: null, usageKnown: false, elapsedMs, error: reason };
-        recordAdvisorCall(st, "delivery", call, outcome, { called });
+        recordAdvisorCall("delivery", call, outcome);
         st.delivery.lastOutcome = outcome;
         structuredResult(st, "delivery", { outcome, elapsedMs: call.elapsedMs ?? elapsedMs, model: call.model || model, error: reason, budget }, turn);
         if (outcome === "cancelled" || outcome === "steered") {
@@ -1981,7 +1983,6 @@ export default defineApp(async (sdk) => {
           d.lastOutcome = "model_unavailable";
           st.stats.errors += 1;
           recordAdvisorCall(
-            st,
             "delivery",
             { outcome: "model_unavailable", model: "", usage: null, usageKnown: false, elapsedMs: Date.now() - startedAt, error: target.error },
             "model_unavailable",
@@ -1998,7 +1999,6 @@ export default defineApp(async (sdk) => {
           d.lastOutcome = "unknown";
           st.stats.errors += 1;
           recordAdvisorCall(
-            st,
             "delivery",
             { outcome: "unknown", model: `${target.provider}/${target.model}`, usage: null, usageKnown: false, elapsedMs: Date.now() - startedAt, error: "没有可审阅的记录" },
             "unknown",
@@ -2009,9 +2009,8 @@ export default defineApp(async (sdk) => {
         }
 
         if (!validateConfig(cfg)) return;
-        budget = evaluateBudget(st, cfg);
-        advisorCalled = true;
         const result = await runAdvisor({
+          st, phase: "交付前审阅",
           target,
           cfg,
           systemPrompt: input.systemPrompt,
@@ -2019,12 +2018,11 @@ export default defineApp(async (sdk) => {
           images: input.images,
           signal: lifecycle.signal,
         });
-        // 预算告警/未知按实际发起模型流的尝试记（重试也各计一次；预中止零模型调用不计）。
-        if (result.started) await noteBudget(st, budget, "交付前审阅");
+        budget = result.budget ?? null;
         if (!validateConfig(cfg)) return;
         if (!isAnsweredOutcome(result.outcome)) {
           const failureReason = failureText(result.outcome, result);
-          await failDelivery(result.outcome, failureReason, { budget, record: result, called: true });
+          await failDelivery(result.outcome, failureReason, { budget, record: result });
           return;
         }
 
@@ -2035,7 +2033,7 @@ export default defineApp(async (sdk) => {
           st.stats.truncated += 1;
           await log("hana-advisor-mode: 顾问回复被输出上限截断，可调大 maxWords 或换模型");
         }
-        recordAdvisorCall(st, "delivery", result, outcome);
+        recordAdvisorCall("delivery", result, outcome);
         d.lastOutcome = outcome;
         structuredResult(st, "delivery", { outcome, elapsedMs: result.elapsedMs, model: result.model || "", error: null, budget }, turn);
 
@@ -2176,11 +2174,9 @@ export default defineApp(async (sdk) => {
         const elapsedMs = Date.now() - startedAt;
         const reason = reasonOf(error);
         recordAdvisorCall(
-          st,
           "delivery",
           { outcome: "provider_error", model: "", usage: null, usageKnown: false, elapsedMs, error: reason },
           "provider_error",
-          { called: advisorCalled },
         );
         structuredResult(st, "delivery", { outcome: "provider_error", elapsedMs, model: "", error: reason }, turn);
         await log(`hana-advisor-mode: 交付前审阅失败，放行：${reason}`);
@@ -2440,7 +2436,7 @@ export default defineApp(async (sdk) => {
   }
 
   /** 同步审阅失败/取消的记账与日志（不抛异常）；同时保存结构化结果与送审结论（失败/取消一律不签发回执）。 */
-  async function recordSyncFailure(st, kind, outcome, reason, startedAt, target = null, budget = null, called = false, expectedTurn = st.turn) {
+  async function recordSyncFailure(st, kind, outcome, reason, startedAt, target = null, budget = null, expectedTurn = st.turn) {
     if (outcome === "timed_out") st.stats.timeouts += 1;
     if (outcome === "cancelled" || outcome === "steered") {
       st.stats.cancelled += 1;
@@ -2451,11 +2447,9 @@ export default defineApp(async (sdk) => {
     const elapsedMs = Date.now() - startedAt;
     const model = target?.model ? `${target.provider}/${target.model}` : "";
     recordAdvisorCall(
-      st,
       kind,
       { outcome, text: "", usage: null, usageKnown: false, elapsedMs, model, error: reason },
       outcome,
-      { called },
     );
     const cancelled = outcome === "cancelled" || outcome === "steered";
     structuredResult(st, kind, {
@@ -2623,7 +2617,7 @@ export default defineApp(async (sdk) => {
     const abortResult = async (outcome, target = null) => {
       const cancelled = outcome === "cancelled" || outcome === "steered";
       const reason = cancelled ? syncWaitAbortReason(outcome) : outcomeReasonText(outcome, effectiveTimeoutMs);
-      await recordSyncFailure(st, "review", outcome, reason, startedAt, target, budget, false, turn);
+      await recordSyncFailure(st, "review", outcome, reason, startedAt, target, budget, turn);
       if (cancelled) return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       return { action: "fail", reason: `顾问审阅未完成（${outcome}）：${reason}` };
     };
@@ -2635,12 +2629,12 @@ export default defineApp(async (sdk) => {
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       if (targetStep.aborted) return await abortResult(targetStep.outcome);
       if (targetStep.error) {
-        await recordSyncFailure(st, "review", "provider_error", reasonOf(targetStep.error), startedAt, null, budget, false, turn);
+        await recordSyncFailure(st, "review", "provider_error", reasonOf(targetStep.error), startedAt, null, budget, turn);
         return { action: "fail", reason: `顾问审阅未完成（provider_error）：${reasonOf(targetStep.error)}` };
       }
       target = targetStep.value;
       if (target.error) {
-        await recordSyncFailure(st, "review", "model_unavailable", target.error, startedAt, target, budget, false, turn);
+        await recordSyncFailure(st, "review", "model_unavailable", target.error, startedAt, target, budget, turn);
         return { action: "fail", reason: `顾问审阅未完成（model_unavailable）：${target.error}` };
       }
 
@@ -2648,14 +2642,14 @@ export default defineApp(async (sdk) => {
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       if (readStep.aborted) return await abortResult(readStep.outcome, target);
       if (readStep.error) {
-        await recordSyncFailure(st, "review", "unknown", `读取会话失败（${reasonOf(readStep.error)}）`, startedAt, target, budget, false, turn);
+        await recordSyncFailure(st, "review", "unknown", `读取会话失败（${reasonOf(readStep.error)}）`, startedAt, target, budget, turn);
         return { action: "fail", reason: "读取会话失败" };
       }
       const messages = withTurnMessages(linearizeEntries(readStep.value.entries, readStep.value.leafId), invocation);
 
       const input = buildAdvisorInput(messages, { cfg, target, promptFn: patrolPrompt });
       if (!input.projection.count) {
-        await recordSyncFailure(st, "review", "unknown", "没有可审阅的记录", startedAt, target, budget, false, turn);
+        await recordSyncFailure(st, "review", "unknown", "没有可审阅的记录", startedAt, target, budget, turn);
         return { action: "fail", reason: "没有可审阅的记录" };
       }
 
@@ -2678,7 +2672,6 @@ export default defineApp(async (sdk) => {
         return { action: "pass" };
       }
       claim = decision.claim;
-      budget = evaluateBudget(st, cfg);
       if (!validateConfig(cfg)) {
         dropClaim("设置未确认或已变更，暂停审阅");
         return await invalidConfigHookResult(cfg);
@@ -2686,6 +2679,7 @@ export default defineApp(async (sdk) => {
 
       advisorCalled = true;
       result = await runAdvisor({
+        st, phase: "同步定期审阅",
         target,
         cfg: effectiveCfg,
         systemPrompt: input.systemPrompt,
@@ -2693,8 +2687,7 @@ export default defineApp(async (sdk) => {
         images: input.images,
         signal: lifecycle.signal,
       });
-      // 预算告警/未知按实际发起模型流的尝试记（重试也各计一次；预中止零模型调用不计）。
-      if (result.started) await noteBudget(st, budget, "同步定期审阅");
+      budget = result.budget ?? null;
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
 
       const rawOutcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
@@ -2707,29 +2700,29 @@ export default defineApp(async (sdk) => {
       );
       if (wait.signal.aborted) {
         const reason = syncWaitAbortReason(outcome);
-        await recordSyncFailure(st, "review", outcome, reason, startedAt, target, budget, result.started, turn);
+        await recordSyncFailure(st, "review", outcome, reason, startedAt, target, budget, turn);
         return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       }
       if (lifecycle.aborted()) {
         if (outcome === "timed_out") {
           const reason = outcomeReasonText("timed_out", effectiveTimeoutMs);
-          await recordSyncFailure(st, "review", "timed_out", reason, startedAt, target, budget, result.started, turn);
+          await recordSyncFailure(st, "review", "timed_out", reason, startedAt, target, budget, turn);
           return { action: "fail", reason: `顾问审阅未完成（timed_out）：${reason}` };
         }
         const cancelledOutcome = outcome === "steered" ? "steered" : "cancelled";
-        await recordSyncFailure(st, "review", cancelledOutcome, syncWaitAbortReason(cancelledOutcome), startedAt, target, budget, result.started, turn);
+        await recordSyncFailure(st, "review", cancelledOutcome, syncWaitAbortReason(cancelledOutcome), startedAt, target, budget, turn);
         return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       }
       if (!isAnsweredOutcome(outcome)) {
         const reason = failureText(outcome, result);
-        await recordSyncFailure(st, "review", outcome, reason, startedAt, target, budget, result.started, turn);
+        await recordSyncFailure(st, "review", outcome, reason, startedAt, target, budget, turn);
         return { action: "fail", reason: `顾问审阅未完成（${outcome}）：${reason}` };
       }
 
       st.stats.reviews += 1;
       st.stats.lastAt = Date.now();
       if (outcome === "truncated") st.stats.truncated += 1;
-      recordAdvisorCall(st, "review", result, outcome);
+      recordAdvisorCall("review", result, outcome);
       structuredResult(st, "review", { outcome, elapsedMs: result.elapsedMs, model: result.model || targetModel(target), error: null, budget }, turn);
       if (outcome === "no_concerns") {
         st.stats.silent += 1;
@@ -2745,7 +2738,7 @@ export default defineApp(async (sdk) => {
       });
       if (!fittedEntry.ok) {
         // 条目收敛后仍不合法：不写无效条目，按未完成放行。
-        await recordSyncFailure(st, "review", "unknown", `顾问建议无法满足宿主条目限制（${fittedEntry.reason}）`, startedAt, target, budget, result.started, turn);
+        await recordSyncFailure(st, "review", "unknown", `顾问建议无法满足宿主条目限制（${fittedEntry.reason}）`, startedAt, target, budget, turn);
         return { action: "fail", reason: `顾问审阅未完成（条目无效：${fittedEntry.reason}）` };
       }
       const entry = fittedEntry.entry;
@@ -2771,7 +2764,7 @@ export default defineApp(async (sdk) => {
       else dropClaim(reason);
       const caughtOutcome = late || (called ? "provider_error" : "unknown");
       const caughtReason = late ? outcomeReasonText(late, effectiveTimeoutMs) : reason;
-      await recordSyncFailure(st, "review", caughtOutcome, caughtReason, startedAt, target, budget, called, turn);
+      await recordSyncFailure(st, "review", caughtOutcome, caughtReason, startedAt, target, budget, turn);
       if (late === "cancelled" || late === "steered") return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       return { action: "fail", reason: `顾问审阅未完成（${caughtOutcome}）：${caughtReason}` };
     } finally {
@@ -2920,7 +2913,7 @@ export default defineApp(async (sdk) => {
       settledOutcome = outcome;
       if (cancelled) restoreAttemptState();
       else markFailedAttempt();
-      await recordSyncFailure(st, "delivery", outcome, reason, startedAt, targetArg, budget, false, turn);
+      await recordSyncFailure(st, "delivery", outcome, reason, startedAt, targetArg, budget, turn);
       if (cancelled) return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       return { action: "fail", reason: `顾问审阅未完成（${outcome}）：${reason}` };
     };
@@ -2933,12 +2926,12 @@ export default defineApp(async (sdk) => {
       if (wait.signal.aborted) {
         const outcome = wait.signal.reason?.outcome === "steered" ? "steered" : "cancelled";
         restoreAttemptState();
-        await recordSyncFailure(st, "delivery", outcome, syncWaitAbortReason(outcome), startedAt, null, budget, false, turn);
+        await recordSyncFailure(st, "delivery", outcome, syncWaitAbortReason(outcome), startedAt, null, budget, turn);
         return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       }
       if (readStep.aborted) return await abortResult(readStep.outcome);
       if (readStep.error) {
-        await recordSyncFailure(st, "delivery", "unknown", `读取会话失败（${reasonOf(readStep.error)}）`, startedAt, null, budget, false, turn);
+        await recordSyncFailure(st, "delivery", "unknown", `读取会话失败（${reasonOf(readStep.error)}）`, startedAt, null, budget, turn);
         return { action: "fail", reason: "读取会话失败" };
       }
       const messages = withFinalMessage(linearizeEntries(readStep.value.entries, readStep.value.leafId), message);
@@ -3004,7 +2997,7 @@ export default defineApp(async (sdk) => {
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       if (targetStep.aborted) return await abortResult(targetStep.outcome);
       if (targetStep.error) {
-        await recordSyncFailure(st, "delivery", "provider_error", reasonOf(targetStep.error), startedAt, null, budget, false, turn);
+        await recordSyncFailure(st, "delivery", "provider_error", reasonOf(targetStep.error), startedAt, null, budget, turn);
         return { action: "fail", reason: `顾问审阅未完成（provider_error）：${reasonOf(targetStep.error)}` };
       }
       target = targetStep.value;
@@ -3027,7 +3020,7 @@ export default defineApp(async (sdk) => {
       st.syncDeliveryRevisionRequested = false;
       if (target.error) {
         markFailedAttempt();
-        await recordSyncFailure(st, "delivery", "model_unavailable", target.error, startedAt, target, budget, false, turn);
+        await recordSyncFailure(st, "delivery", "model_unavailable", target.error, startedAt, target, budget, turn);
         return { action: "fail", reason: `顾问审阅未完成（model_unavailable）：${target.error}` };
       }
 
@@ -3041,18 +3034,18 @@ export default defineApp(async (sdk) => {
       });
       if (!input.projection.count) {
         markFailedAttempt();
-        await recordSyncFailure(st, "delivery", "unknown", "没有可审阅的记录", startedAt, target, budget, false, turn);
+        await recordSyncFailure(st, "delivery", "unknown", "没有可审阅的记录", startedAt, target, budget, turn);
         return { action: "fail", reason: "没有可审阅的记录" };
       }
       const coverage = input.projection.coverage;
 
-      budget = evaluateBudget(st, cfg);
       if (!validateConfig(cfg)) {
         restoreAttemptState();
         return await invalidConfigHookResult(cfg);
       }
       advisorCalled = true;
       result = await runAdvisor({
+        st, phase: "同步交付审阅",
         target,
         cfg: effectiveCfg,
         systemPrompt: input.systemPrompt,
@@ -3060,8 +3053,7 @@ export default defineApp(async (sdk) => {
         images: input.images,
         signal: lifecycle.signal,
       });
-      // 预算告警/未知按实际发起模型流的尝试记（重试也各计一次；预中止零模型调用不计）。
-      if (result.started) await noteBudget(st, budget, "同步交付审阅");
+      budget = result.budget ?? null;
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
 
       const rawOutcome = result.outcome === "advice" && isSilent(result.text) ? "no_concerns" : result.outcome;
@@ -3072,7 +3064,7 @@ export default defineApp(async (sdk) => {
       settledOutcome = outcome;
       if (wait.signal.aborted) {
         restoreAttemptState();
-        await recordSyncFailure(st, "delivery", outcome, syncWaitAbortReason(outcome), startedAt, target, budget, result.started, turn);
+        await recordSyncFailure(st, "delivery", outcome, syncWaitAbortReason(outcome), startedAt, target, budget, turn);
         return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       }
       if (lifecycle.aborted()) {
@@ -3080,18 +3072,18 @@ export default defineApp(async (sdk) => {
           // 模型调用阶段超时是技术失败：登记失败键，同答复同配置重遇直接 fail，不再发起第二次模型调用。
           markFailedAttempt();
           const reason = outcomeReasonText("timed_out", effectiveTimeoutMs);
-          await recordSyncFailure(st, "delivery", "timed_out", reason, startedAt, target, budget, result.started, turn);
+          await recordSyncFailure(st, "delivery", "timed_out", reason, startedAt, target, budget, turn);
           return { action: "fail", reason: `顾问审阅未完成（timed_out）：${reason}` };
         }
         restoreAttemptState();
         const cancelledOutcome = outcome === "steered" ? "steered" : "cancelled";
-        await recordSyncFailure(st, "delivery", cancelledOutcome, syncWaitAbortReason(cancelledOutcome), startedAt, target, budget, result.started, turn);
+        await recordSyncFailure(st, "delivery", cancelledOutcome, syncWaitAbortReason(cancelledOutcome), startedAt, target, budget, turn);
         return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       }
       if (!isAnsweredOutcome(outcome)) {
         const reason = failureText(outcome, result);
         markFailedAttempt();
-        await recordSyncFailure(st, "delivery", outcome, reason, startedAt, target, budget, result.started, turn);
+        await recordSyncFailure(st, "delivery", outcome, reason, startedAt, target, budget, turn);
         return { action: "fail", reason: `顾问审阅未完成（${outcome}）：${reason}` };
       }
       // 「处理过」与「明确无意见」分开记录：去重键只防重复调用，不代表通过。
@@ -3103,7 +3095,7 @@ export default defineApp(async (sdk) => {
       st.stats.deliveries += 1;
       st.stats.lastAt = Date.now();
       if (outcome === "truncated") st.stats.truncated += 1;
-      recordAdvisorCall(st, "delivery", result, outcome);
+      recordAdvisorCall("delivery", result, outcome);
 
       // 本次执行是否仍然有效：配置代际、轮次、授权未撤销、signal 未中止。返回前不再插入异步调用。
       const current = validateConfig(cfg) && st.turn === turn && !wait.signal.aborted && !lifecycle.aborted();
@@ -3142,7 +3134,7 @@ export default defineApp(async (sdk) => {
       if (!fittedEntry.ok) {
         // 条目收敛后仍不合法：不写无效条目，也不把返回意见当作宿主已采纳。
         markFailedAttempt();
-        await recordSyncFailure(st, "delivery", "unknown", `顾问建议无法满足宿主条目限制（${fittedEntry.reason}）`, startedAt, target, budget, result.started, turn);
+        await recordSyncFailure(st, "delivery", "unknown", `顾问建议无法满足宿主条目限制（${fittedEntry.reason}）`, startedAt, target, budget, turn);
         return { action: "fail", reason: `顾问审阅未完成（条目无效：${fittedEntry.reason}）` };
       }
       const entry = fittedEntry.entry;
@@ -3174,7 +3166,7 @@ export default defineApp(async (sdk) => {
         // 能算出答复/模型/分支就尽量登记失败键，重遇返回 fail 不冒充已审。
         st.syncDeliveryFailedKey = currentFailureKey();
       }
-      await recordSyncFailure(st, "delivery", caughtOutcome, caughtReason, startedAt, target, budget, called, turn);
+      await recordSyncFailure(st, "delivery", caughtOutcome, caughtReason, startedAt, target, budget, turn);
       if (late === "cancelled" || late === "steered") return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       return { action: "fail", reason: `顾问审阅未完成（${caughtOutcome}）：${caughtReason}` };
     } finally {
@@ -3256,9 +3248,10 @@ export default defineApp(async (sdk) => {
         const lines = models.map((model) => {
           const name = typeof model.name === "string" && model.name && model.name !== model.id ? `  （${model.name}）` : "";
           const current = model.isCurrent === true ? "  ← 当前" : "";
-          return `${model.provider} / ${model.id}${name}${current}`;
+          const unavailable = isValidAdvisorProvider(model.provider) ? "" : "  （不可用，宿主不接受此供应商标识）";
+          return `${model.provider} / ${model.id}${name}${current}${unavailable}`;
         });
-        return ["把下面某一行的 provider 和 id 原样填进 设置 → 顾问模式：", ...lines].join("\n");
+        return ["请选择未标为不可用的模型，将 provider 和 id 原样填进 设置 → 顾问模式：", ...lines].join("\n");
       },
     });
 
