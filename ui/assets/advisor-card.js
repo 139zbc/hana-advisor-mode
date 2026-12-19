@@ -25,6 +25,35 @@ const OUTCOME_LABELS = {
   provider_error: "提供方错误",
   unknown: "未知结局",
 };
+// 送审结论与模型结果分开展示；旧记录缺值显示「历史未记录」。
+const DECISION_LABELS = {
+  approved: "已签发通过回执",
+  revision_requested: "已请求修订",
+  incomplete: "未确认（覆盖或证据不足）",
+  failed: "未确认（审阅失败）",
+  skipped: "未确认（未送审）",
+  cancelled: "未确认（已取消）",
+};
+const DECISION_REASON_LABELS = {
+  explicit_no_concerns: "顾问明确返回无意见",
+  advisor_advice: "顾问提出实质建议",
+  silent_but_not_exact: "顾问静默但不是精确的 NO_CONCERNS",
+  advisor_truncated: "顾问回复被输出上限截断",
+  final_answer_incomplete: "待审终稿未完整送审",
+  request_incomplete: "当前用户请求未完整送审",
+  evidence_incomplete: "图片或附件证据不足",
+  coverage_unknown: "无法确认送审覆盖范围",
+  model_not_completed: "顾问模型未正常完成",
+  model_not_started: "顾问模型未真正发起",
+  execution_not_current: "本次执行身份已失效",
+  unchanged_after_revision: "要求修订后原样返回",
+  duplicate_answer: "同一答复已处理过",
+  policy_skipped: "策略跳过，未调用顾问",
+  review_failed: "顾问调用失败",
+  review_cancelled: "顾问调用已取消",
+  max_rounds: "已达到修订轮次上限",
+  insufficient_budget: "剩余预算不足最低调用预算",
+};
 const IMAGE_REASON_LABELS = {
   unsupported: "模型不支持图片",
   "unavailable-or-limit": "无法读取或超出限制",
@@ -125,8 +154,15 @@ function render(record) {
   }
   if (typeof record.outcome === "string" && record.outcome) {
     const outcome = document.createElement("span");
-    outcome.textContent = `结局：${OUTCOME_LABELS[record.outcome] || record.outcome}`;
+    outcome.textContent = `模型结果：${OUTCOME_LABELS[record.outcome] || record.outcome}`;
     META.append(outcome);
+  }
+  if (typeof record.decisionStatus === "string" && record.decisionStatus) {
+    const decision = document.createElement("span");
+    const head = DECISION_LABELS[record.decisionStatus] || record.decisionStatus;
+    const detail = record.decisionReason ? DECISION_REASON_LABELS[record.decisionReason] || record.decisionReason : "";
+    decision.textContent = `送审结论：${head}${detail ? `（${detail}）` : ""}`;
+    META.append(decision);
   }
   if (typeof record.elapsedMs === "number" && Number.isFinite(record.elapsedMs) && record.elapsedMs >= 0) {
     const elapsed = document.createElement("span");
@@ -143,6 +179,12 @@ function render(record) {
     if (coverage.truncated) bits.push("文本已截断");
     if (coverage.compacted) bits.push("含宿主压缩摘要");
     if (coverage.windowLimited) bits.push("按模型窗口估算预算");
+    // 待审对象级覆盖：终稿与用户请求是否完整送审（只证明 App 构造的内容）。
+    const finalAnswer = coverage.finalAnswer && typeof coverage.finalAnswer === "object" ? coverage.finalAnswer : null;
+    if (finalAnswer) bits.push(finalAnswer.complete === true ? "终稿完整送审" : "终稿未完整送审");
+    if (coverage.requestComplete === true) bits.push("用户请求完整");
+    else if (coverage.requestComplete === false) bits.push("用户请求未完整送审");
+    if (coverage.evidenceIncomplete === true) bits.push("图片或附件证据不足");
     if (bits.length) {
       const node = document.createElement("span");
       node.textContent = `覆盖：${bits.join("，")}`;

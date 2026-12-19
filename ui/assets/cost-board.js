@@ -22,6 +22,35 @@ const OUTCOME_LABELS = {
   not_triggered: "未触发",
 };
 const LAST_STATUS_LABELS = { completed: "已完成", incomplete: "未完成", cancelled: "已取消", skipped: "已跳过" };
+// 送审结论与模型结果分开展示；旧记录缺值显示「历史未记录」。
+const DECISION_LABELS = {
+  approved: "已签发通过回执",
+  revision_requested: "已请求修订",
+  incomplete: "未确认（覆盖或证据不足）",
+  failed: "未确认（审阅失败）",
+  skipped: "未确认（未送审）",
+  cancelled: "未确认（已取消）",
+};
+const DECISION_REASON_LABELS = {
+  explicit_no_concerns: "顾问明确返回无意见",
+  advisor_advice: "顾问提出实质建议",
+  silent_but_not_exact: "顾问静默但不是精确的 NO_CONCERNS",
+  advisor_truncated: "顾问回复被输出上限截断",
+  final_answer_incomplete: "待审终稿未完整送审",
+  request_incomplete: "当前用户请求未完整送审",
+  evidence_incomplete: "图片或附件证据不足",
+  coverage_unknown: "无法确认送审覆盖范围",
+  model_not_completed: "顾问模型未正常完成",
+  model_not_started: "顾问模型未真正发起",
+  execution_not_current: "本次执行身份已失效",
+  unchanged_after_revision: "要求修订后原样返回",
+  duplicate_answer: "同一答复已处理过",
+  policy_skipped: "策略跳过，未调用顾问",
+  review_failed: "顾问调用失败",
+  review_cancelled: "顾问调用已取消",
+  max_rounds: "已达到修订轮次上限",
+  insufficient_budget: "剩余预算不足最低调用预算",
+};
 
 const $ = (id) => document.getElementById(id);
 const BOARD = $("board");
@@ -159,6 +188,19 @@ function formatLastResults(lastResults) {
   return `最近结构化结果：定期 ${label("review")}｜交付 ${label("delivery")}｜咨询 ${label("consult")}`;
 }
 
+/** 送审结论一行：与模型结果分开展示；旧记录缺值显示「历史未记录」。 */
+function formatDecisions(lastResults) {
+  if (!lastResults || typeof lastResults !== "object") return "";
+  const label = (kind) => {
+    const item = lastResults[kind];
+    if (!item || typeof item.decisionStatus !== "string" || !item.decisionStatus) return "历史未记录";
+    const head = DECISION_LABELS[item.decisionStatus] || item.decisionStatus;
+    const detail = item.decisionReason ? DECISION_REASON_LABELS[item.decisionReason] || item.decisionReason : "";
+    return `${head}${detail ? `（${detail}）` : ""}`;
+  };
+  return `送审结论：定期 ${label("review")}｜交付 ${label("delivery")}｜咨询 ${label("consult")}`;
+}
+
 function renderSessions(snapshot) {
   const container = $("sessions");
   const note = $("ledger-note");
@@ -230,6 +272,8 @@ function renderSessions(snapshot) {
     }
     const lastLine = formatLastResults(row.lastResults);
     if (lastLine) box.append(el("div", "session-unavailable", lastLine));
+    const decisionLine = formatDecisions(row.lastResults);
+    if (decisionLine) box.append(el("div", "session-unavailable", decisionLine));
     container.append(box);
   }
   $("sessions-section").hidden = false;

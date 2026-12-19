@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { defineApp } from "./sdk/app-contract/server-client.js";
 import { askAdvisor, isAnsweredOutcome, isFailureOutcome } from "./lib/advisor.js";
-import { createConfigReader, effectiveHookTimeoutMs, reasonOf, SESSION_TOKEN_BUDGET_MAX, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN, TURN_TOKEN_BUDGET_MAX } from "./lib/config.js";
+import { createConfigReader, effectiveHookTimeoutMs, normalizeReviewPolicy, reasonOf, resolveHookBudget, SESSION_TOKEN_BUDGET_MAX, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN, TURN_TOKEN_BUDGET_MAX } from "./lib/config.js";
 import {
   analyzeDeliveryBranch,
   assistantTextOf,
@@ -12,10 +12,20 @@ import {
   isFinalAssistantMessage,
   linearizeEntries,
   normalizeImageRecords,
+  partsOf,
   projectMessage,
   withFinalMessage,
 } from "./lib/context.js";
 import { acceptancePrompt, buildDeliveryText, buildPatrolText, deliveryPrompt, isSilent, patrolPrompt } from "./lib/prompts.js";
+import {
+  DECISION_STATUSES,
+  buildDecision,
+  canApprove,
+  coverageSummaryOf,
+  decideDelivery,
+  describeResultCompact,
+  fitReviewEntry,
+} from "./lib/review-decision.js";
 import { buildCostSnapshot, createUsageTracker, formatCostSummary, RECENT_SESSIONS, summarizeLedger } from "./lib/cost.js";
 import { createConcurrencyGate, createSessionState, markSessionAdvisorUsageUnknown, recordSessionAdvisorUsage, resetDeliveryRequest, startTurn } from "./lib/state.js";
 import {
@@ -304,6 +314,23 @@ export default defineApp(async (sdk) => {
   const disabledResult = () => ({ action: "pass" });
   /** 两个 Early 钩子是否都注册成功（热补丁宿主才认这两个词）；注册成功不等于已授权。 */
   let syncHooksReady = false;
+  /** 最近一次从钩子载荷里实收到的宿主审阅策略声明（V3.0 不传，V3.0.1 计划由宿主显式传入）。 */
+  let lastHostPolicy = { declared: false, valid: false, policy: null, error: null };
+
+  /**
+   * 读宿主在本次钩子载荷里声明的审阅策略（只读）。
+   * V3.0 的载荷净化与 bus.decide 都不传这个字段，所以缺失是正常情况：
+   * 返回未声明，预算按估算走，界面显示「宿主策略未声明」。声明非法时记日志并按未声明处理。
+   */
+  function readHostPolicy(invocation, phase) {
+    const raw = invocation?.reviewPolicy ?? invocation?.policy ?? null;
+    const normalized = normalizeReviewPolicy(raw);
+    lastHostPolicy = normalized;
+    if (normalized.declared && !normalized.valid) {
+      void log(`hana-advisor-mode: ${phase} 收到非法宿主审阅策略，按未声明处理：${normalized.error}`);
+    }
+    return normalized;
+  }
 
   /**
    * 查宿主权限台账里某个能力词的实际授权状态。响应形状：{ capabilities: [{ capability, status, enforcement }] }，
@@ -471,8 +498,9 @@ export default defineApp(async (sdk) => {
   /**
    * 组装一次送审输入：图片只转发会话条目里的内联 base64 图片；模型 input 不含 image 时不转发，
    * 改用明确的无图提示词；投影里的图片占位写明附带或省略原因。
+   * finalMessage / requestTargetId 只用于生成待审对象级覆盖证据（终稿与用户请求是否完整送审）。
    */
-  function buildAdvisorInput(messages, { cfg, target, focus, promptFn, requestView = null }) {
+  function buildAdvisorInput(messages, { cfg, target, focus, promptFn, requestView = null, finalMessage = null, requestTargetId = null }) {
     const imageInfo = collectImages(messages);
     const supportsVision = modelSupportsVision(target?.info);
     const images = supportsVision ? imageInfo.images : [];
@@ -518,6 +546,8 @@ export default defineApp(async (sdk) => {
       imageMode,
       imagesCoverage,
       ...(requestView ? { requestView } : {}),
+      ...(finalMessage ? { finalMessage } : {}),
+      ...(requestTargetId ? { requestTargetId } : {}),
     });
     if (requestView) {
       // 请求视图的来源信息由投影默认 requestView 承接：只给来源/叶子等定位字段，不带 callToken、system 提示。
@@ -531,6 +561,35 @@ export default defineApp(async (sdk) => {
           leafId: requestView.leafId ?? null,
         },
       };
+    }
+    // 证据不足：只看真正的视觉证据。
+    // 图片采集层（collectImages / projectMessage）已把工具结果、助手正文里的 [attached_image: …] 字面量视为数据，
+    // 只有用户消息的正文标记、hanaImage 元数据与内联图片块会生成图片记录；所以这里看记录本身即可。
+    // 当前请求范围（最后一条用户消息及其之后）内有缺失 → 不发回执；
+    // 跨轮依赖：当前请求文字在要图（上图/截图/这张图…）而会话里存在缺失的视觉证据时，无法判断依赖关系，保守不发回执。
+    if (projection.coverage && projection.coverage.evidenceIncomplete === false) {
+      const list = Array.isArray(messages) ? messages : [];
+      let lastUserIndex = -1;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i]?.role === "user") {
+          lastUserIndex = i;
+          break;
+        }
+      }
+      const records = Array.isArray(imageInfo.imageRecords) ? imageInfo.imageRecords : [];
+      const missing = (record) => Boolean(record) && record.included !== true;
+      // 找不到用户消息时保守地按整段评估。
+      const inRequestScope = (record) => lastUserIndex < 0 || (typeof record.messageIndex === "number" && record.messageIndex >= lastUserIndex);
+      const missingInRequest = records.some((record) => missing(record) && inRequestScope(record));
+      const requestText = lastUserIndex >= 0
+        ? partsOf(list[lastUserIndex].content)
+            .filter((part) => part.type === "text" && typeof part.text === "string")
+            .map((part) => part.text)
+            .join("\n")
+        : "";
+      const mentionsImage = /(截图|上图|这张图|那张图|图中|图里|看图|照片|画面|screenshot|attached_image|image\b)/i.test(requestText);
+      const missingAnywhere = records.some(missing);
+      if (missingInRequest || (mentionsImage && missingAnywhere)) projection.coverage.evidenceIncomplete = true;
     }
     return { images, seesImages, imagesCoverage, imageMode, systemPrompt, projection };
   }
@@ -865,6 +924,7 @@ export default defineApp(async (sdk) => {
           }
 
           // 先写卡片快照，再在提交前复查轮次/信号：存储等待期间换轮或中止时，迟到建议不返回给主模型。
+          // 按需咨询不是终稿审阅：没有待审终稿，也不签发回执，不记录送审结论；统计里用结局标签。
           saved = await rememberAdvice({
             sessionId,
             text: result.text,
@@ -889,7 +949,13 @@ export default defineApp(async (sdk) => {
           st.stats.lastAt = Date.now();
           if (finalOutcome === "truncated") st.stats.truncated += 1;
           recordAdvisorCall(st, "consult", result, finalOutcome);
-          structuredResult(st, "consult", { outcome: finalOutcome, elapsedMs: result.elapsedMs, model: result.model || "", error: null, budget }, turn);
+          structuredResult(st, "consult", {
+            outcome: finalOutcome,
+            elapsedMs: result.elapsedMs,
+            model: result.model || "",
+            error: null,
+            budget,
+          }, turn);
           const budgetLine = budget.status === "warning" || budget.status === "unknown" ? `\n\n[${describeTokenBudget(budget)}]` : "";
           // 顾问输出按不可信源正文转义；包裹头 [顾问建议] 只由本应用生成、只出现这一次。卡片快照仍存原文。
           const adviceBody = escapeAdvisorBody(result.text);
@@ -1099,6 +1165,16 @@ export default defineApp(async (sdk) => {
         reviewMayBeSkipped: runtime.reviewMayBeSkipped,
         authorizationScope: runtime.authorizationScope,
         recovery: runtime.recovery,
+        /** 本次宿主策略：只在实收声明后才有值；V2/V3.0 未声明时 declared 为 false。 */
+        hostPolicy: {
+          declared: lastHostPolicy.declared === true,
+          valid: lastHostPolicy.valid === true,
+          protocol: lastHostPolicy.policy?.protocol ?? null,
+          quality: lastHostPolicy.policy?.quality ?? null,
+          timeoutMs: lastHostPolicy.policy?.timeoutMs ?? null,
+          maxRevisions: lastHostPolicy.policy?.maxRevisions ?? null,
+          error: lastHostPolicy.error ?? null,
+        },
       },
       models,
       modelsError,
@@ -2187,13 +2263,17 @@ export default defineApp(async (sdk) => {
     return list;
   }
 
-  /** 一条要交给宿主持久追加的 custom_message 草稿；超长正文截断到宿主建议上限以内。 */
+  /**
+   * 一条要交给宿主持久追加的 custom_message 草稿。
+   * 正文按 V3 字节预算收敛（原始与规范化后的整个 entries 都不超过 131072 字节）并带截断标识；
+   * 收敛后仍不合法时返回 { ok:false }，调用方必须 fail，不写无效条目。
+   */
   function reviewEntry({ customType, content, phase, round, meta = {} }) {
     let text = String(content ?? "");
     if (text.length > ENTRY_TEXT_MAX) {
       text = `${text.slice(0, ENTRY_TEXT_MAX)}\n[顾问建议过长，已截断 ${text.length - ENTRY_TEXT_MAX} 字符]`;
     }
-    return {
+    const draft = {
       type: "custom_message",
       customType,
       content: text,
@@ -2205,6 +2285,9 @@ export default defineApp(async (sdk) => {
         ...meta,
       },
     };
+    const fitted = fitReviewEntry(draft, { appId: APP_ID });
+    if (!fitted.ok) return { ok: false, reason: fitted.reason, bytes: fitted.bytes, entry: null, truncated: fitted.truncated };
+    return { ok: true, reason: null, bytes: fitted.bytes, entry: fitted.entry, truncated: fitted.truncated };
   }
 
   /** 输入栏等待状态：等顾问时显示文案，结束时隐藏；任何失败都静默跳过，不影响审阅。 */
@@ -2356,7 +2439,7 @@ export default defineApp(async (sdk) => {
     };
   }
 
-  /** 同步审阅失败/取消的记账与日志（不抛异常）；同时保存结构化结果。 */
+  /** 同步审阅失败/取消的记账与日志（不抛异常）；同时保存结构化结果与送审结论（失败/取消一律不签发回执）。 */
   async function recordSyncFailure(st, kind, outcome, reason, startedAt, target = null, budget = null, called = false, expectedTurn = st.turn) {
     if (outcome === "timed_out") st.stats.timeouts += 1;
     if (outcome === "cancelled" || outcome === "steered") {
@@ -2374,8 +2457,20 @@ export default defineApp(async (sdk) => {
       outcome,
       { called },
     );
-    structuredResult(st, kind, { outcome, elapsedMs, model, error: reason, budget }, expectedTurn);
-    if (outcome === "cancelled" || outcome === "steered") {
+    const cancelled = outcome === "cancelled" || outcome === "steered";
+    structuredResult(st, kind, {
+      outcome,
+      elapsedMs,
+      model,
+      error: reason,
+      budget,
+      decision: buildDecision({
+        status: cancelled ? DECISION_STATUSES.CANCELLED : DECISION_STATUSES.FAILED,
+        reason: cancelled ? "review_cancelled" : "review_failed",
+        coverage: null,
+      }),
+    }, expectedTurn);
+    if (cancelled) {
       await log(`hana-advisor-mode: 同步审阅已取消（${outcome}）：${reason}`);
     } else {
       await log(`hana-advisor-mode: 同步审阅失败，放行：${reason}`);
@@ -2385,6 +2480,7 @@ export default defineApp(async (sdk) => {
   /** agent/pre-request：工具步骤到点后同步等顾问，建议由宿主持久追加并继续下一步。 */
   async function handlePreRequest(invocation) {
     if (!syncHooksReady) return undefined;
+    const receivedAt = Date.now();
     const sessionId = invocation?.session?.sessionId || null;
     const sessionPath = invocation?.session?.sessionPath || null;
     if (!sessionId && !sessionPath) return undefined;
@@ -2408,6 +2504,8 @@ export default defineApp(async (sdk) => {
       if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request skipped reason=not-authorized count=unchanged`);
       return undefined;
     }
+    // 宿主策略只在实收声明后使用；未声明时按估算走。
+    const hostPolicy = readHostPolicy(invocation, "agent/pre-request");
 
     if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
     if (cfg.sessionAdvisor === "off") return disabledResult();
@@ -2460,7 +2558,29 @@ export default defineApp(async (sdk) => {
     const turn = st.turn;
     const startedAt = Date.now();
     const sessionRef = { sessionId, sessionPath };
-    const effectiveTimeoutMs = effectiveHookTimeoutMs(cfg.timeoutMs);
+    // 共用预算函数：从收到事件开始计时，扣除配置与权限探测耗时；宿主声明策略时优先用宿主上限。
+    const hookBudget = resolveHookBudget({ cfgTimeoutMs: cfg.timeoutMs, elapsedMs: Date.now() - receivedAt, hostPolicy });
+    if (!hookBudget.sufficient) {
+      // 剩余预算不足最低调用预算：不启动模型，记 insufficient_budget，按未完成放行。
+      st.stats.skipped += 1;
+      st.stats.notTriggered += 1;
+      if (st.reviewOwner === reviewOwner) {
+        st.reviewing = false;
+        st.reviewOwner = null;
+      }
+      gate.release();
+      structuredResult(st, "review", {
+        outcome: "not_triggered",
+        elapsedMs: Date.now() - startedAt,
+        reason: "insufficient_budget",
+        error: null,
+        decision: buildDecision({ status: DECISION_STATUSES.SKIPPED, reason: "insufficient_budget", coverage: null }),
+      }, turn);
+      await log(`hana-advisor-mode: 同步定期审阅跳过（insufficient_budget）：剩余 ${hookBudget.remainingMs}ms，来源 ${hookBudget.source}`);
+      void store.save();
+      return { action: "fail", reason: `顾问审阅未完成（insufficient_budget）：剩余预算 ${hookBudget.remainingMs} 毫秒不足最低调用预算` };
+    }
+    const effectiveTimeoutMs = hookBudget.remainingMs;
     const effectiveCfg = { ...cfg, timeoutMs: effectiveTimeoutMs };
     const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
     const wait = createWaitControl(invocation, sessionRef);
@@ -2616,16 +2736,22 @@ export default defineApp(async (sdk) => {
         return { action: "pass" };
       }
 
-      const entry = reviewEntry({
+      const fittedEntry = reviewEntry({
         customType: TRUSTED_PATROL_CUSTOM_TYPE,
         content: buildPatrolText(result.text, { first: !st.notified, sync: true }),
         phase: "agent/pre-request",
         round: Number.isInteger(invocation?.round) && invocation.round >= 0 ? invocation.round : 0,
         meta: { model: result.model, truncated: outcome === "truncated" },
       });
+      if (!fittedEntry.ok) {
+        // 条目收敛后仍不合法：不写无效条目，按未完成放行。
+        await recordSyncFailure(st, "review", "unknown", `顾问建议无法满足宿主条目限制（${fittedEntry.reason}）`, startedAt, target, budget, result.started, turn);
+        return { action: "fail", reason: `顾问审阅未完成（条目无效：${fittedEntry.reason}）` };
+      }
+      const entry = fittedEntry.entry;
       st.notified = true;
       st.stats.injected += 1;
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request appended chars=${entry.content.length}`);
+      if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request appended chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       return { action: "append", entries: [entry] };
     } catch (error) {
@@ -2662,6 +2788,7 @@ export default defineApp(async (sdk) => {
   /** agent/before-delivery：最终答复前同步审顾问；有实质意见就持久追加并让同一次执行继续修订。 */
   async function handleBeforeDelivery(invocation) {
     if (!syncHooksReady) return undefined;
+    const receivedAt = Date.now();
     const sessionId = invocation?.session?.sessionId || null;
     const sessionPath = invocation?.session?.sessionPath || null;
     if (!sessionId && !sessionPath) return undefined;
@@ -2683,6 +2810,8 @@ export default defineApp(async (sdk) => {
       if (cfg.debug) await log(`hana-advisor-mode debug: sync before-delivery skipped reason=not-authorized`);
       return undefined;
     }
+    // 宿主策略只在实收声明后使用；未声明时按估算走。
+    const hostPolicy = readHostPolicy(invocation, "agent/before-delivery");
 
     const message = invocation?.message;
     if (!isFinalAssistantMessage(message)) return undefined;
@@ -2690,8 +2819,10 @@ export default defineApp(async (sdk) => {
     if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
     if (cfg.sessionAdvisor === "off") return disabledResult();
     const hostRound = Number.isInteger(invocation?.round) && invocation.round >= 0 ? invocation.round : null;
-    if (hostRound !== null && hostRound >= EARLY_DELIVERY_MAX_ROUNDS) {
-      await log(`hana-advisor-mode: 交付修订达到上限（${EARLY_DELIVERY_MAX_ROUNDS} 轮），放行结束`);
+    // 轮次上限：宿主声明的 maxRevisions 优先，否则用 App 自身上限（与 V3 默认 3 一致）。
+    const maxRounds = hostPolicy.valid ? hostPolicy.policy.maxRevisions : EARLY_DELIVERY_MAX_ROUNDS;
+    if (hostRound !== null && hostRound >= maxRounds) {
+      await log(`hana-advisor-mode: 交付修订达到上限（${maxRounds} 轮），放行结束；新稿未再验收`);
       return { action: "pass" };
     }
 
@@ -2711,7 +2842,29 @@ export default defineApp(async (sdk) => {
     const turn = st.turn;
     const startedAt = Date.now();
     const sessionRef = { sessionId, sessionPath };
-    const effectiveTimeoutMs = effectiveHookTimeoutMs(cfg.timeoutMs);
+    // 共用预算函数：从收到事件开始计时，扣除配置与权限探测耗时；宿主声明策略时优先用宿主上限。
+    const hookBudget = resolveHookBudget({ cfgTimeoutMs: cfg.timeoutMs, elapsedMs: Date.now() - receivedAt, hostPolicy });
+    if (!hookBudget.sufficient) {
+      // 剩余预算不足最低调用预算：不启动模型，记 insufficient_budget，不签发回执。
+      st.stats.skipped += 1;
+      st.stats.notTriggered += 1;
+      if (st.deliveryOwner === deliveryOwner) {
+        st.deliveryReviewing = false;
+        st.deliveryOwner = null;
+      }
+      gate.release();
+      structuredResult(st, "delivery", {
+        outcome: "not_triggered",
+        elapsedMs: Date.now() - startedAt,
+        reason: "insufficient_budget",
+        error: null,
+        decision: buildDecision({ status: DECISION_STATUSES.SKIPPED, reason: "insufficient_budget", coverage: null }),
+      }, turn);
+      await log(`hana-advisor-mode: 同步交付审阅跳过（insufficient_budget）：剩余 ${hookBudget.remainingMs}ms，来源 ${hookBudget.source}`);
+      void store.save();
+      return { action: "fail", reason: `顾问审阅未完成（insufficient_budget）：剩余预算 ${hookBudget.remainingMs} 毫秒不足最低调用预算` };
+    }
+    const effectiveTimeoutMs = hookBudget.remainingMs;
     const effectiveCfg = { ...cfg, timeoutMs: effectiveTimeoutMs };
     const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
     // 先建等待控制与统一生命周期，再读会话：宿主停止/插话、设置关闭与总时限都覆盖读会话、模型解析与调用。
@@ -2723,6 +2876,8 @@ export default defineApp(async (sdk) => {
     let advisorCalled = false;
     let previousSyncHash = st.syncDeliveryHash;
     let previousSyncFailedKey = st.syncDeliveryFailedKey;
+    let previousApproved = st.syncDeliveryApproved;
+    let previousRevisionRequested = st.syncDeliveryRevisionRequested;
     let target = null;
     let branch = null;
     let result = null;
@@ -2745,6 +2900,8 @@ export default defineApp(async (sdk) => {
     const markFailedAttempt = () => {
       if (controlStale(cfg)) return;
       st.syncDeliveryHash = previousSyncHash;
+      st.syncDeliveryApproved = previousApproved;
+      st.syncDeliveryRevisionRequested = previousRevisionRequested;
       // 分支身份尚未读取成功时不缓存占位失败，后续钩子允许重新探测。
       st.syncDeliveryFailedKey = branch ? currentFailureKey() : previousSyncFailedKey;
     };
@@ -2752,6 +2909,8 @@ export default defineApp(async (sdk) => {
       if (controlStale(cfg)) return;
       st.syncDeliveryHash = previousSyncHash;
       st.syncDeliveryFailedKey = previousSyncFailedKey;
+      st.syncDeliveryApproved = previousApproved;
+      st.syncDeliveryRevisionRequested = previousRevisionRequested;
     };
     const abortResult = async (outcome, targetArg = null) => {
       const cancelled = outcome === "cancelled" || outcome === "steered";
@@ -2787,29 +2946,57 @@ export default defineApp(async (sdk) => {
       if (st.syncDeliveryRequestKey !== branch.requestKey) {
         st.syncDeliveryRequestKey = branch.requestKey;
         st.syncDeliveryHash = null;
+        st.syncDeliveryApproved = false;
+        st.syncDeliveryRevisionRequested = false;
         st.syncDeliveryFailedKey = null;
         st.syncDeliveryRounds = 0;
         st.syncBudgetNotified = null;
       }
       previousSyncHash = st.syncDeliveryHash;
       previousSyncFailedKey = st.syncDeliveryFailedKey;
+      previousApproved = st.syncDeliveryApproved;
+      previousRevisionRequested = st.syncDeliveryRevisionRequested;
       const round = hostRound ?? st.syncDeliveryRounds;
-      if (round >= EARLY_DELIVERY_MAX_ROUNDS) {
+      if (round >= maxRounds) {
         st.stats.notTriggered += 1;
-        structuredResult(st, "delivery", { outcome: "not_triggered", elapsedMs: Date.now() - startedAt, reason: "max_rounds", error: null }, turn);
+        // 第三次修订生成的新稿没有再验收：明确显示「达到上限，未确认」，不签发回执。
+        structuredResult(st, "delivery", {
+          outcome: "not_triggered",
+          elapsedMs: Date.now() - startedAt,
+          reason: "max_rounds",
+          error: null,
+          decision: buildDecision({ status: DECISION_STATUSES.SKIPPED, reason: "max_rounds", coverage: null }),
+        }, turn);
         if (st.syncBudgetNotified !== round) {
           st.syncBudgetNotified = round;
-          await log(`hana-advisor-mode: 交付修订达到上限（${EARLY_DELIVERY_MAX_ROUNDS} 轮），放行结束`);
+          await log(`hana-advisor-mode: 交付修订达到上限（${maxRounds} 轮），放行结束；新稿未再验收`);
         }
         return { action: "pass" };
       }
 
-      // 同一份最终答复已经审过（模型没有改就再交一次）：不再重复审，避免循环。
-      // 只有成功审过的答复才 pass；技术失败过的同答复（绑定有效模型/档次/证据）重遇返回 fail（未审），不冒充已审。
-      if (st.syncDeliveryHash === answerHash) {
+      // 同一份最终答复在同一份请求证据下已经处理过（模型没有改就再交一次）：不再重复审，避免循环。
+      // 「处理过」不等于「明确无意见」：同文再次出现一律普通 pass，不从重复命中推出通过，也不签发第二张回执。
+      // 新增工具证据、换模型或思考档次后键不同，允许重新审阅。
+      if (st.syncDeliveryHash === currentFailureKey()) {
         st.stats.duplicates += 1;
-        structuredResult(st, "delivery", { outcome: "skipped_duplicate", elapsedMs: Date.now() - startedAt, reason: "already_reviewed", error: null }, turn);
-        if (cfg.debug) await log("hana-advisor-mode debug: sync before-delivery skipped duplicate answer");
+        const wasApproved = st.syncDeliveryApproved === true;
+        const afterRevision = st.syncDeliveryRevisionRequested === true;
+        const duplicateDecision = buildDecision({
+          status: DECISION_STATUSES.SKIPPED,
+          reason: afterRevision ? "unchanged_after_revision" : "duplicate_answer",
+          coverage: null,
+        });
+        structuredResult(st, "delivery", {
+          outcome: "skipped_duplicate",
+          elapsedMs: Date.now() - startedAt,
+          reason: "already_reviewed",
+          error: null,
+          decision: duplicateDecision,
+        }, turn);
+        if (cfg.debug) {
+          await log(`hana-advisor-mode debug: sync before-delivery skipped duplicate answer (approved=${wasApproved} afterRevision=${afterRevision})`);
+        }
+        // 重复命中一律普通 pass：pass 不携带 entries，也不带 reviewed/outcome。
         return { action: "pass" };
       }
 
@@ -2831,21 +3018,33 @@ export default defineApp(async (sdk) => {
       }
       previousSyncHash = st.syncDeliveryHash;
       previousSyncFailedKey = st.syncDeliveryFailedKey;
+      previousApproved = st.syncDeliveryApproved;
+      previousRevisionRequested = st.syncDeliveryRevisionRequested;
       // 进行中的尝试不能当作已审：清掉成功哈希；失败则记入 failedKey，重遇返回 fail。
       st.syncDeliveryHash = null;
       st.syncDeliveryFailedKey = null;
+      st.syncDeliveryApproved = false;
+      st.syncDeliveryRevisionRequested = false;
       if (target.error) {
         markFailedAttempt();
         await recordSyncFailure(st, "delivery", "model_unavailable", target.error, startedAt, target, budget, false, turn);
         return { action: "fail", reason: `顾问审阅未完成（model_unavailable）：${target.error}` };
       }
 
-      const input = buildAdvisorInput(messages, { cfg, target, focus: DELIVERY_FOCUS, promptFn: deliveryPrompt });
+      const input = buildAdvisorInput(messages, {
+        cfg,
+        target,
+        focus: DELIVERY_FOCUS,
+        promptFn: deliveryPrompt,
+        finalMessage: message,
+        requestTargetId: branch.lastUserEntryId || null,
+      });
       if (!input.projection.count) {
         markFailedAttempt();
         await recordSyncFailure(st, "delivery", "unknown", "没有可审阅的记录", startedAt, target, budget, false, turn);
         return { action: "fail", reason: "没有可审阅的记录" };
       }
+      const coverage = input.projection.coverage;
 
       budget = evaluateBudget(st, cfg);
       if (!validateConfig(cfg)) {
@@ -2895,30 +3094,62 @@ export default defineApp(async (sdk) => {
         await recordSyncFailure(st, "delivery", outcome, reason, startedAt, target, budget, result.started, turn);
         return { action: "fail", reason: `顾问审阅未完成（${outcome}）：${reason}` };
       }
-      st.syncDeliveryHash = answerHash;
+      // 「处理过」与「明确无意见」分开记录：去重键只防重复调用，不代表通过。
+      st.syncDeliveryHash = currentFailureKey();
       st.syncDeliveryFailedKey = null;
+      st.syncDeliveryApproved = false;
+      st.syncDeliveryRevisionRequested = false;
 
       st.stats.deliveries += 1;
       st.stats.lastAt = Date.now();
       if (outcome === "truncated") st.stats.truncated += 1;
       recordAdvisorCall(st, "delivery", result, outcome);
-      structuredResult(st, "delivery", { outcome, elapsedMs: result.elapsedMs, model: result.model || targetModel(target), error: null, budget }, turn);
+
+      // 本次执行是否仍然有效：配置代际、轮次、授权未撤销、signal 未中止。返回前不再插入异步调用。
+      const current = validateConfig(cfg) && st.turn === turn && !wait.signal.aborted && !lifecycle.aborted();
+      const decision = decideDelivery({ message, result, outcome, coverage, current });
+      structuredResult(st, "delivery", {
+        outcome,
+        elapsedMs: result.elapsedMs,
+        model: result.model || targetModel(target),
+        error: null,
+        budget,
+        decision,
+      }, turn);
+
       if (outcome === "no_concerns") {
         st.stats.silent += 1;
+        // 唯一签发点：全部条件成立才返回 reviewed/outcome；其余一律普通 pass。
+        if (canApprove({ message, result, outcome, coverage, current })) {
+          st.syncDeliveryApproved = true;
+          return { action: "pass", reviewed: true, outcome: "no_concerns" };
+        }
+        if (cfg.debug) {
+          await log(`hana-advisor-mode debug: sync before-delivery silent without receipt (${decision.reason || "unknown"})`);
+        }
         return { action: "pass" };
       }
 
       st.stats.delivered += 1;
       if (hostRound === null) st.syncDeliveryRounds = round + 1;
-      const entry = reviewEntry({
+      const fittedEntry = reviewEntry({
         customType: TRUSTED_DELIVERY_CUSTOM_TYPE,
         content: buildDeliveryText(result.text),
         phase: "agent/before-delivery",
         round,
         meta: { model: result.model, truncated: outcome === "truncated" },
       });
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync before-delivery revise round=${round} chars=${entry.content.length}`);
+      if (!fittedEntry.ok) {
+        // 条目收敛后仍不合法：不写无效条目，也不把返回意见当作宿主已采纳。
+        markFailedAttempt();
+        await recordSyncFailure(st, "delivery", "unknown", `顾问建议无法满足宿主条目限制（${fittedEntry.reason}）`, startedAt, target, budget, result.started, turn);
+        return { action: "fail", reason: `顾问审阅未完成（条目无效：${fittedEntry.reason}）` };
+      }
+      const entry = fittedEntry.entry;
+      st.syncDeliveryRevisionRequested = true;
+      if (cfg.debug) await log(`hana-advisor-mode debug: sync before-delivery revise round=${round} chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
+      // 只能称「已请求修订」；无宿主确认不能称「已写入」。
       return { action: "revise", entries: [entry] };
     } catch (error) {
       if (controlStale(cfg)) return disabledResult();
@@ -3038,26 +3269,67 @@ export default defineApp(async (sdk) => {
         const cfg = await config.read();
         const runtime = await resolveReviewRuntime(cfg);
         const rows = state.snapshot();
-        const syncLabel = !cfg.syncReview
+        // 命令只给一眼能看完的摘要；完整统计、费用与最近调用看卡片中心「顾问成本看板」或 /advisor_cost。
+        // 斜杠命令输出在某些界面会把换行折成空格，所以摘要不依赖多行：一整段用分隔符隔开。
+        const modeShort = cfg.mode === "ondemand" ? "按需咨询" : cfg.mode === "periodic" ? "定期审阅" : "关闭";
+        const syncShort = !cfg.syncReview
           ? "关"
           : runtime.syncStatus === "active"
-            ? "开（钩子可用）"
+            ? "开"
             : runtime.syncStatus === "fallback"
-              ? runtime.fallbackReason === "not-authorized"
-                ? "开（未授权，走后台）"
-                : "开（钩子不可用，走后台）"
-              : "开（授权未确认；本次可能未经审阅）";
-        const budgetLabel = `token 软预算：单轮 ${cfg.turnTokenBudget > 0 ? cfg.turnTokenBudget : "禁用"} / 会话 ${cfg.sessionTokenBudget > 0 ? cfg.sessionTokenBudget : "禁用"}（仅告警，不跳过审阅）`;
-        const head = `介入方式：${cfg.mode}；advisor 工具：${toolVisible ? "对主模型可见" : "对主模型隐藏"}；同步审阅：${syncLabel}；计数口径：${runtime.counterUnit}；顾问模型：${cfg.advisorProvider || "未填"} / ${cfg.advisorModel || "未填"}；${budgetLabel}`;
-        if (!rows.length) return `${head}\n还没有记录到任何会话。`;
-        const resultOf = (row, kind) => describeStructuredResult(row.lastResults?.[kind]);
-        const lines = rows.map((row) => {
-          const s = row.stats;
+              ? "退后台"
+              : "未确认";
+        const modelShort = `${cfg.advisorProvider || "未填"}/${cfg.advisorModel || "未填"}`;
+        const head = `顾问模式 ${modeShort} ｜ 同步审阅 ${syncShort} ｜ 顾问 ${modelShort}`;
+        if (!rows.length) return `${head} ｜ 还没有记录到任何会话`;
+        const KINDS = [["review", "定期"], ["delivery", "交付"], ["consult", "咨询"]];
+        // 只保非零计数（零值省略）：没有发生的事不占屏。
+        const countersOf = (row) => {
+          const s = row.stats || {};
+          const pairs = [
+            ["工具", row.toolCount], ["审阅", s.reviews], ["追加", s.injected], ["静默", s.silent],
+            ["问诊", s.consults], ["交付", s.deliveries], ["回传", s.delivered], ["失败", s.errors],
+            ["跳过", s.skipped], ["丢弃", s.dropped], ["待发", row.pending], ["轮次", s.turns],
+            ["截断", s.truncated], ["超时", s.timeouts], ["取消", s.cancelled], ["重复", s.duplicates],
+            ["未触发", s.notTriggered], ["预算告警", s.budgetWarnings], ["预算未知", s.budgetUnknown], ["未审提示", s.notices],
+          ];
+          return pairs.filter(([, n]) => Number(n) > 0).map(([label, n]) => `${label} ${n}`);
+        };
+        // 轮次（turns）只记「这个会话开过几轮」，不代表发生过审阅；有真实计数或最近结果才算活动会话。
+        const hasActivity = (row) => countersOf(row).some((part) => !part.startsWith("轮次 ")) || KINDS.some(([kind]) => Boolean(row.lastResults?.[kind]));
+        // 最近一次结果：只列有结果的种类，每类一个短标签；完整描述看成本看板。
+        const lastBits = (row) => KINDS
+          .filter(([kind]) => row.lastResults?.[kind])
+          .map(([kind, label]) => `${label} ${describeResultCompact(row.lastResults[kind]) || outcomeLabel(row.lastResults[kind].outcome)}`);
+        // 会话标签：从会话文件名前的时间戳取「MM-DD HH:MM」，取不到就用尾巴。
+        const labelOf = (row) => {
           const tail = row.sessionId.split(/[\\/]/).pop() || row.sessionId;
-          const label = tail.length > 28 ? `${tail.slice(0, 28)}…` : tail;
-          return `${label}  工具 ${row.toolCount}  审阅 ${s.reviews}  追加 ${s.injected}  静默 ${s.silent}  问诊 ${s.consults}  交付 ${s.deliveries}  回传 ${s.delivered}  失败 ${s.errors}  跳过 ${s.skipped}  丢弃 ${s.dropped}  待发 ${row.pending}  轮次 ${s.turns}  截断 ${s.truncated}  超时 ${s.timeouts}  取消 ${s.cancelled}  重复 ${s.duplicates || 0}  未触发 ${s.notTriggered || 0}  预算告警 ${s.budgetWarnings || 0}  预算未知 ${s.budgetUnknown || 0}  未审提示 ${s.notices || 0}\n    最近结果：定期 ${resultOf(row, "review")}｜交付 ${resultOf(row, "delivery")}｜咨询 ${resultOf(row, "consult")}`;
+          const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})-(\d{2})/.exec(tail);
+          return m ? `${m[2]}-${m[3]} ${m[4]}:${m[5]}` : tail.length > 14 ? `${tail.slice(0, 14)}…` : tail;
+        };
+        const MAX_LISTED = 4;
+        // 按最近活动时间倒序；同一时间保留 snapshot 的最近使用顺序。
+        const recentFirst = rows
+          .map((row, index) => ({ row, index, at: Number(row.stats?.lastAt) || 0 }))
+          .sort((a, b) => b.at - a.at || b.index - a.index)
+          .map((item) => item.row);
+        const active = recentFirst.filter(hasActivity);
+        const quiet = recentFirst.length - active.length;
+        const listed = active.slice(0, MAX_LISTED);
+        const omitted = active.length - listed.length;
+        const intro = active.length
+          ? `共 ${rows.length} 个会话：${active.length} 个有审阅记录${quiet > 0 ? `、${quiet} 个无` : ""}${omitted > 0 ? `（列最近 ${listed.length} 个）` : ""}`
+          : `共 ${rows.length} 个会话，均无审阅记录`;
+        const CIRCLED = ["①", "②", "③", "④"];
+        const items = listed.map((row, index) => {
+          const counters = countersOf(row);
+          const last = lastBits(row);
+          const parts = [labelOf(row), ...counters];
+          if (last.length) parts.push(`最近 ${last.join("／")}`);
+          return `${CIRCLED[index] || `${index + 1}.`} ${parts.join(" · ")}`;
         });
-        return [head, ...lines].join("\n");
+        const footer = "详情看卡片中心「顾问成本看板」或 /advisor_cost";
+        return [head, intro, ...items, footer].join(" ｜ ");
       },
     });
 

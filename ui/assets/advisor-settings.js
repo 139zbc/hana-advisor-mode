@@ -103,6 +103,15 @@ function modeReviewPathText(cfg, runtime) {
   return "";
 }
 
+/** 本次宿主策略：只在实收声明后展示；未声明是 V2/V3.0 的正常情况。 */
+function hostPolicyText(runtime) {
+  const policy = runtime?.hostPolicy;
+  if (!policy || typeof policy !== "object" || policy.declared !== true) return "本次宿主策略：宿主策略未声明（按估算预算运行）。";
+  if (policy.valid !== true) return `本次宿主策略：宿主声明无效，按未声明处理（${policy.error || "取值非法"}）。`;
+  const seconds = typeof policy.timeoutMs === "number" ? Math.round(policy.timeoutMs / 1000) : "?";
+  return `本次宿主策略：协议 ${policy.protocol} · ${policy.quality === "audit" ? "审计" : "标准"} · 等待上限 ${seconds} 秒 · 最多 ${policy.maxRevisions} 次修订。`;
+}
+
 function updateModeHint(cfg, runtime = state?.runtime) {
   if (stateUnconfirmed) {
     $("mode-hint").textContent = "状态未确认：显示最后确认的设置，请稍后重新打开设置页核实。";
@@ -114,7 +123,7 @@ function updateModeHint(cfg, runtime = state?.runtime) {
   const path = modeReviewPathText(cfg, runtime);
   $("mode-hint").textContent = [base, path].filter(Boolean).join(" ");
   const runtimeNode = $("runtime-status");
-  if (runtimeNode) runtimeNode.textContent = syncRuntimeText(cfg, runtime);
+  if (runtimeNode) runtimeNode.textContent = [syncRuntimeText(cfg, runtime), hostPolicyText(runtime)].join(" ");
 }
 const NUMERIC_KEYS = ["timeoutSec", "reviewEverySteps", "maxWords", "contextCharBudget", "toolResultMaxChars", "keepRecentMessages", "turnTokenBudget", "sessionTokenBudget"];
 const CHEVRON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
