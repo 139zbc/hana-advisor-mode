@@ -41,6 +41,7 @@ const DECISION_REASON_LABELS = {
   advisor_truncated: "顾问回复被输出上限截断",
   final_answer_incomplete: "待审终稿未完整送审",
   request_incomplete: "当前用户请求未完整送审",
+  request_unverified: "当前用户请求完整性未核实",
   evidence_incomplete: "图片或附件证据不足",
   coverage_unknown: "无法确认送审覆盖范围",
   model_not_completed: "顾问模型未正常完成",
@@ -60,6 +61,53 @@ const IMAGE_REASON_LABELS = {
   "reference-only": "会话只保存图片引用",
   partial: "部分省略",
 };
+
+/** false 只在本次 evidence 确有缺失/裁剪证据时才算「未完整送审」；旧记录或未知一律说不完整未核实。 */
+function requestEvidenceShowsLoss(evidence) {
+  if (!evidence || typeof evidence !== "object") return false;
+  if (evidence.partClipped === true || evidence.budgetClipped === true) return true;
+  if (evidence.omitted === true) {
+    // 旧记录缺 targetId 的 block-missing 可能只是定位失败，不当作确证缺失。
+    if (evidence.reason === "block-missing") return typeof evidence.targetId === "string" && evidence.targetId.length > 0;
+    return true;
+  }
+  return false;
+}
+
+/** 完整 coverage 卡的旧记录：requestComplete=false 但缺本次缺失/裁剪证据，只能按未核实。 */
+function legacyRequestIncomplete(record) {
+  const coverage = record && record.coverage && typeof record.coverage === "object" ? record.coverage : null;
+  return Boolean(coverage) && coverage.requestComplete === false && !requestEvidenceShowsLoss(coverage.requestEvidence);
+}
+
+/** 结论明细：旧卡 request_incomplete 与覆盖行统一成中性历史文案，避免标题不完整/明细未知矛盾。 */
+function decisionReasonDetail(record) {
+  if (!record || typeof record.decisionReason !== "string" || !record.decisionReason) return "";
+  if (record.decisionReason === "request_incomplete" && legacyRequestIncomplete(record)) return "请求完整性未核实（历史记录）";
+  return DECISION_REASON_LABELS[record.decisionReason] || record.decisionReason;
+}
+
+/** 覆盖摘要片段：只说已有布尔与原因码，不推算百分比，也不把预算提示说成撞窗口。 */
+function coverageBits(coverage) {
+  const bits = [];
+  if (Number.isFinite(coverage.kept) && Number.isFinite(coverage.messages)) {
+    bits.push(`保留 ${coverage.kept}/${coverage.messages} 条`);
+    if (Number(coverage.dropped) > 0) bits.push(`省略 ${coverage.dropped} 条`);
+  }
+  if (coverage.truncated) bits.push("文本已截断");
+  if (coverage.compacted) bits.push("含宿主压缩摘要");
+  if (coverage.windowLimited) bits.push("已按模型窗口计算输入预算");
+  if (coverage.windowTooSmall) bits.push("模型窗口过小");
+  if (coverage.budgetExceeded) bits.push("输入超出预算");
+  // 待审对象级覆盖：终稿与用户请求是否完整送审（只证明 App 构造的内容）。
+  const finalAnswer = coverage.finalAnswer && typeof coverage.finalAnswer === "object" ? coverage.finalAnswer : null;
+  if (finalAnswer) bits.push(finalAnswer.complete === true ? "终稿完整送审" : "终稿未完整送审");
+  if (coverage.requestComplete === true) bits.push("用户请求完整送审");
+  else if (coverage.requestComplete === false && requestEvidenceShowsLoss(coverage.requestEvidence)) bits.push("用户请求未完整送审");
+  else bits.push("用户请求完整性未核实");
+  if (coverage.evidenceIncomplete === true) bits.push("图片或附件证据不足");
+  return bits;
+}
 
 let collapsed = false;
 
@@ -160,7 +208,7 @@ function render(record) {
   if (typeof record.decisionStatus === "string" && record.decisionStatus) {
     const decision = document.createElement("span");
     const head = DECISION_LABELS[record.decisionStatus] || record.decisionStatus;
-    const detail = record.decisionReason ? DECISION_REASON_LABELS[record.decisionReason] || record.decisionReason : "";
+    const detail = decisionReasonDetail(record);
     decision.textContent = `送审结论：${head}${detail ? `（${detail}）` : ""}`;
     META.append(decision);
   }
@@ -171,20 +219,7 @@ function render(record) {
   }
   const coverage = record.coverage && typeof record.coverage === "object" ? record.coverage : null;
   if (coverage) {
-    const bits = [];
-    if (Number.isFinite(coverage.kept) && Number.isFinite(coverage.messages)) {
-      bits.push(`保留 ${coverage.kept}/${coverage.messages} 条`);
-      if (Number(coverage.dropped) > 0) bits.push(`省略 ${coverage.dropped} 条`);
-    }
-    if (coverage.truncated) bits.push("文本已截断");
-    if (coverage.compacted) bits.push("含宿主压缩摘要");
-    if (coverage.windowLimited) bits.push("按模型窗口估算预算");
-    // 待审对象级覆盖：终稿与用户请求是否完整送审（只证明 App 构造的内容）。
-    const finalAnswer = coverage.finalAnswer && typeof coverage.finalAnswer === "object" ? coverage.finalAnswer : null;
-    if (finalAnswer) bits.push(finalAnswer.complete === true ? "终稿完整送审" : "终稿未完整送审");
-    if (coverage.requestComplete === true) bits.push("用户请求完整");
-    else if (coverage.requestComplete === false) bits.push("用户请求未完整送审");
-    if (coverage.evidenceIncomplete === true) bits.push("图片或附件证据不足");
+    const bits = coverageBits(coverage);
     if (bits.length) {
       const node = document.createElement("span");
       node.textContent = `覆盖：${bits.join("，")}`;

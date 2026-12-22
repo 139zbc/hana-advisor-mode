@@ -43,7 +43,7 @@
  * `shared/` exists for.
  */
 /** The host decisions a v2 app may register an adjudicator for. */
-export type AppHookWord = "agent/before-start" | "agent/pre-step" | "tools/pre-execute" | "tools/post-execute" | "provider/before-request" | "messages/post-assistant" | "session/input" | "session.beforeCompact" | "provider/before-headers" | "messages/post-message";
+export type AppHookWord = "agent/before-start" | "agent/pre-step" | "tools/pre-execute" | "tools/post-execute" | "provider/before-request" | "messages/post-assistant" | "session/input" | "session.beforeCompact" | "provider/before-headers" | "messages/post-message" | "agent/review-after-tools" | "agent/review-before-delivery";
 /**
  * Every `AppHookWord`, in the order `lib/session-hooks/registry.ts`'s
  * `SESSION_HOOK_DECISIONS` serves them.
@@ -65,7 +65,19 @@ export declare const APP_HOOK_CAPABILITIES: Readonly<{
     readonly "session/input": "app/hooks.session-input";
     readonly "provider/before-headers": "app/hooks.provider-before-headers";
     readonly "messages/post-message": "app/hooks.messages-post-message";
+    readonly "agent/review-after-tools": "app/hooks.review-after-tools";
+    readonly "agent/review-before-delivery": "app/hooks.review-before-delivery";
 }>;
+/**
+ * Write consent for the native review channel: `append` and `revise` both need
+ * this word, and `revise` additionally needs the revise word below. These are
+ * NOT the hook words' read grants (`app/hooks.review-after-tools` /
+ * `app/hooks.review-before-delivery`); a review can only be read when the
+ * phase's read grant is present, and only written when the write grants are.
+ */
+export declare const APP_HOOK_REVIEW_APPEND_CAPABILITY = "app/hooks.review-append";
+/** Additional write consent for `revise` on `agent/review-before-delivery`. */
+export declare const APP_HOOK_REVIEW_REVISE_CAPABILITY = "app/hooks.review-revise";
 /** Read-only lifecycle observation is a separate, default-deny permission. */
 export declare const APP_HOOK_OBSERVE_CAPABILITY = "app/hooks.observe";
 /** Separate consent for exposing or replacing inline images on session/input. */
@@ -74,7 +86,7 @@ export declare const APP_HOOK_SESSION_INPUT_IMAGES_CAPABILITY = "app/hooks.sessi
 export type AppHookEvent = "agent/session-start" | "session.shutdown" | "agent/settled" | "session/compacted" | "session/compact-failed" | "provider/after-response";
 export declare const APP_HOOK_EVENTS: readonly AppHookEvent[];
 /** Every individually grantable Hook capability, including observation and images. */
-export type AppHookCapability = (typeof APP_HOOK_CAPABILITIES)[AppHookWord] | typeof APP_HOOK_OBSERVE_CAPABILITY | typeof APP_HOOK_SESSION_INPUT_IMAGES_CAPABILITY;
+export type AppHookCapability = (typeof APP_HOOK_CAPABILITIES)[AppHookWord] | typeof APP_HOOK_REVIEW_APPEND_CAPABILITY | typeof APP_HOOK_REVIEW_REVISE_CAPABILITY | typeof APP_HOOK_OBSERVE_CAPABILITY | typeof APP_HOOK_SESSION_INPUT_IMAGES_CAPABILITY;
 /** `APP_HOOK_CAPABILITIES`'s values, in `APP_HOOK_WORDS` order — the set a route's whitelist can spread in. */
 export declare const APP_HOOK_CAPABILITY_WORDS: readonly AppHookCapability[];
 /** Is `word` one of the App hook words this table knows, narrowing the type when it is. */

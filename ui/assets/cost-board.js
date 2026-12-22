@@ -38,6 +38,7 @@ const DECISION_REASON_LABELS = {
   advisor_truncated: "顾问回复被输出上限截断",
   final_answer_incomplete: "待审终稿未完整送审",
   request_incomplete: "当前用户请求未完整送审",
+  request_unverified: "当前用户请求完整性未核实",
   evidence_incomplete: "图片或附件证据不足",
   coverage_unknown: "无法确认送审覆盖范围",
   model_not_completed: "顾问模型未正常完成",

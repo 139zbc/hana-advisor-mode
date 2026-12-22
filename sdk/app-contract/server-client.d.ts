@@ -5,7 +5,7 @@
  */
 import type { AppEntryContext, AppEntryStorageScope } from "./entry-context.js";
 import type { AppRegistration } from "./registration.js";
-import type { AppHookEvent, AppHookWord, HanaPluginHookListenerV2, HanaPluginHookAdjudicatorV2, HanaPluginToolRegistrationV2, HanaPluginToolExecuteContextV2 } from "./context.js";
+import type { AppHookEvent, AppHookWord, HanaPluginHookListenerV2, HanaPluginHookAdjudicatorV2, HanaPluginHookReviewOptionsV2, HanaPluginToolRegistrationV2, HanaPluginToolExecuteContextV2 } from "./context.js";
 import type { AppServiceRequestOptionsV2 } from "./app-services.js";
 import type { AppModelInferenceRequestV2, AppModelStreamEventV2 } from "./models.js";
 import type { AppSpeechRecognitionProvidersResultV2 } from "./media.js";
@@ -61,7 +61,7 @@ export interface AppSdk extends Omit<{
     };
     readonly hooks: {
         on<E extends AppHookEvent>(event: E, listener: HanaPluginHookListenerV2<E>): Promise<AppRegistration>;
-        onDecision<W extends AppHookWord>(word: W, adjudicator: HanaPluginHookAdjudicatorV2<W>): Promise<AppRegistration>;
+        onDecision<W extends AppHookWord>(word: W, adjudicator: HanaPluginHookAdjudicatorV2<W>, options?: HanaPluginHookReviewOptionsV2): Promise<AppRegistration>;
     };
 }
 export declare function createAppSdk(context: AppEntryContext): AppSdk;

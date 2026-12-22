@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { defineApp } from "./sdk/app-contract/server-client.js";
 import { askAdvisor, isAnsweredOutcome, isFailureOutcome } from "./lib/advisor.js";
-import { createConfigReader, effectiveHookTimeoutMs, isValidAdvisorProvider, normalizeReviewPolicy, reasonOf, resolveHookBudget, SESSION_TOKEN_BUDGET_MAX, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN, TURN_TOKEN_BUDGET_MAX } from "./lib/config.js";
+import { createConfigReader, effectiveHookTimeoutMs, isValidAdvisorProvider, NATIVE_REVIEW_CONTENT_MAX, NATIVE_REVIEW_MAX_REVISIONS, NATIVE_REVIEW_TIMEOUT_MAX_MS, normalizeReviewPolicy, reasonOf, resolveHookBudget, SESSION_TOKEN_BUDGET_MAX, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN, TURN_TOKEN_BUDGET_MAX } from "./lib/config.js";
 import {
   analyzeDeliveryBranch,
   assistantTextOf,
@@ -14,6 +14,7 @@ import {
   normalizeImageRecords,
   partsOf,
   projectMessage,
+  requestTarget,
   withFinalMessage,
 } from "./lib/context.js";
 import { acceptancePrompt, buildDeliveryText, buildPatrolText, deliveryPrompt, isSilent, patrolPrompt } from "./lib/prompts.js";
@@ -63,8 +64,23 @@ const TRUSTED_PATROL_CUSTOM_TYPE = `app:${APP_ID}/${PATROL_CUSTOM_TYPE}`;
 const WAITING_STATUS_ID = "advisor-review";
 /** 等待期间多久查一次会话是否来了用户插话。 */
 const WAITING_POLL_MS = 1000;
-/** 交付前审阅在同一次执行内最多修订几轮（与热补丁宿主计数器上限一致）。 */
+/** 交付前审阅在同一次执行内最多修订几轮（旧同步通道与热补丁宿主计数器上限一致）。 */
 const EARLY_DELIVERY_MAX_ROUNDS = 3;
+/** 宿主原生审阅通道的两个词与它们各自的读授权；写授权另算（append / revise）。 */
+const NATIVE_REVIEW_WORDS = Object.freeze({ review: "agent/review-after-tools", delivery: "agent/review-before-delivery" });
+const LEGACY_REVIEW_WORDS = Object.freeze({ review: "agent/pre-request", delivery: "agent/before-delivery" });
+const NATIVE_APPEND_CAPABILITY = "app/hooks.review-append";
+const NATIVE_REVISE_CAPABILITY = "app/hooks.review-revise";
+/** 原生通道每个阶段需要的授权：读阶段词 + 写回。revise 另需 review-revise。 */
+const NATIVE_PHASE_CAPABILITIES = Object.freeze({
+  review: Object.freeze(["app/hooks.review-after-tools", NATIVE_APPEND_CAPABILITY]),
+  delivery: Object.freeze(["app/hooks.review-before-delivery", NATIVE_APPEND_CAPABILITY, NATIVE_REVISE_CAPABILITY]),
+});
+/** 旧同步通道两个词都映射到 app/hooks.agent-pre-step（热补丁约定）。 */
+const LEGACY_PHASE_CAPABILITIES = Object.freeze({
+  review: Object.freeze(["app/hooks.agent-pre-step"]),
+  delivery: Object.freeze(["app/hooks.agent-pre-step"]),
+});
 /** 单条追加消息正文上限（宿主建议 32 KiB，这里留余量）。 */
 const ENTRY_TEXT_MAX = 30000;
 const DELIVERY_FOCUS = "主模型刚给出最终答复（投影最后一条 [助手]），请对照用户的原始需求与后续更正审阅这份交付。";
@@ -74,6 +90,10 @@ const DELIVERY_MAX_REVIEWS = 2;
 const DELIVERY_RETRY_BACKOFF_MS = 5000;
 /** advisor 工具可见性对账间隔：设置变更不推送，轮询发现（按需咨询注册，其余模式不注册）。 */
 const TOOL_SYNC_INTERVAL_MS = 5000;
+/** 原生按需 after-tools 的到点标记有效期：过期未消费的标记作废，不再挡住全局句柄摘除（与 15 分钟兜底定时器同口径）。 */
+const NATIVE_REVIEW_DUE_TTL_MS = 15 * 60 * 1000;
+/** 原生 after-tools 回调返回后的摘除宽限：让宿主先拿到结果并完成校验，此期间不因其它会话换轮立即摘除。 */
+const NATIVE_REVIEW_DISARM_GRACE_MS = 300;
 /** 同步审阅钩子依赖的授权词（热补丁里 agent/pre-request 与 agent/before-delivery 都映射到它）。 */
 const SYNC_REVIEW_CAPABILITY = "app/hooks.agent-pre-step";
 /** 审阅计数口径：一次工具执行算一步（错误结果也算；纯 assistant 消息不算）。 */
@@ -95,7 +115,7 @@ const TOOL_DESCRIPTION = [
   "3) 准备放弃当前方案、切换路线前；",
   "4) 认为任务完成、准备交付前（若产物是网页或图表，先看最新渲染截图再问）。",
   "不要用它做搜索、读文件或执行操作。",
-  "定期审阅模式不提供本工具：自动巡检在后台执行，或在同步审阅开启且钩子可用时等待顾问后继续下一步。收到 [顾问建议｜自动巡检] 时直接处理，不要重复咨询。关闭模式不调用顾问；切换模式后遗留的工具句柄也不会执行咨询。",
+  "定期审阅模式不提供本工具：自动巡检在后台执行，或在同步阶段可用时等待顾问后继续下一步；定期模式还包含交付前审阅。收到 [顾问建议｜自动巡检] 时直接处理，不要重复咨询。关闭模式不调用顾问；切换模式后遗留的工具句柄也不会执行咨询。",
 ].join("\n");
 
 const KEEP_GOING = "继续按你的判断推进。";
@@ -134,6 +154,133 @@ function isOwnToolInvocation(invocation) {
   return Boolean(bridged && typeof bridged === "object" && bridged.server === APP_ID);
 }
 
+/** 原生通道不声明 reviewPolicy；用它统一 lastHostPolicy 与预算分支。 */
+const NO_HOST_POLICY = Object.freeze({ declared: false, valid: false, policy: null, error: null });
+
+/** 原生审阅载荷的会话身份：直接给 sessionId（会话清单里的 sess_ id）与 sessionPath，没有 session 对象。 */
+function nativeSessionRef(invocation) {
+  const sessionId = typeof invocation?.sessionId === "string" && invocation.sessionId ? invocation.sessionId : null;
+  const sessionPath = typeof invocation?.sessionPath === "string" && invocation.sessionPath ? invocation.sessionPath : null;
+  if (!sessionId && !sessionPath) return null;
+  return { sessionId, sessionPath };
+}
+
+function nativeRoundOf(invocation) {
+  const revision = invocation?.revision;
+  return Number.isInteger(revision) && revision >= 0 ? revision : 0;
+}
+
+/**
+ * 原生 toolResults 是扁平的 { toolCallId, toolName, text, isError }，不是 Pi 的 toolResult 消息（没有 content parts、
+ * 没有 details）。这里转成现有投影与 withTurnMessages 认识的形状，text 放进单个 text 块。
+ * 代价：桥接的 tool_call（details.bridgedTool）无法与普通工具区分，本 App 的 advisor 桥接调用在原生通道下会计数。
+ */
+function nativeToolResultMessage(row) {
+  const toolName = typeof row?.toolName === "string" && row.toolName ? row.toolName : "?";
+  const text = typeof row?.text === "string" ? row.text : "";
+  return {
+    role: "toolResult",
+    toolName,
+    ...(typeof row?.toolCallId === "string" && row.toolCallId ? { toolCallId: row.toolCallId } : {}),
+    isError: row?.isError === true,
+    content: [{ type: "text", text }],
+  };
+}
+
+/**
+ * 宿主 RUr.decide 把调用数据摊平在顶层：`{ toolResults, sessionId, runId, reviewId, revision, deadlineMs, signal }`
+ * 或 `{ answer, sessionId, ... }`，并没有 `input` 包层（计划文档里写的 `input.toolResults` 与 1.6.75 实现不符）。
+ * 这里以顶层字段为准，同时兼容 `input.*` 包层。
+ */
+function nativeReviewInput(invocation) {
+  const input = invocation?.input && typeof invocation.input === "object" ? invocation.input : null;
+  return {
+    toolResults: Array.isArray(invocation?.toolResults)
+      ? invocation.toolResults
+      : Array.isArray(input?.toolResults)
+        ? input.toolResults
+        : [],
+    answer:
+      typeof invocation?.answer === "string"
+        ? invocation.answer
+        : typeof input?.answer === "string"
+          ? input.answer
+          : "",
+  };
+}
+
+/** 原生 agent/review-after-tools 载荷 → 内部统一同步请求（旧通道字段形状，加 source 标记）。 */
+function nativeAfterToolsInvocation(invocation) {
+  const session = nativeSessionRef(invocation);
+  if (!session) return null;
+  const rows = nativeReviewInput(invocation).toolResults;
+  return {
+    session,
+    toolResults: rows.map(nativeToolResultMessage),
+    message: null,
+    round: nativeRoundOf(invocation),
+    deadlineMs: Number.isFinite(invocation?.deadlineMs) ? invocation.deadlineMs : null,
+    signal: invocation?.signal ?? null,
+    source: "native",
+  };
+}
+
+/** 原生 agent/review-before-delivery 载荷 → 内部统一同步请求；answer 包成现有逻辑认识的 assistant 消息。 */
+function nativeBeforeDeliveryInvocation(invocation) {
+  const session = nativeSessionRef(invocation);
+  if (!session) return null;
+  const answer = nativeReviewInput(invocation).answer;
+  if (!answer.trim()) return null;
+  return {
+    session,
+    toolResults: [],
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: answer }] },
+    round: nativeRoundOf(invocation),
+    deadlineMs: Number.isFinite(invocation?.deadlineMs) ? invocation.deadlineMs : null,
+    signal: invocation?.signal ?? null,
+    source: "native",
+  };
+}
+
+/** 裁剪原生审阅正文到宿主上限（16384 个 UTF-16 码元），不切断代理对。 */
+function clipNativeReviewContent(raw) {
+  const text = typeof raw === "string" ? raw : "";
+  if (!text.trim()) return "";
+  if (text.length <= NATIVE_REVIEW_CONTENT_MAX) return text;
+  const marker = "\n[顾问建议过长，已按宿主 16384 码元上限截断]";
+  let cut = Math.max(0, NATIVE_REVIEW_CONTENT_MAX - marker.length);
+  const last = text.charCodeAt(cut - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+  return `${text.slice(0, cut)}${marker}`;
+}
+
+/**
+ * 内部同步结果 → 宿主原生审阅结果。
+ * 原生宿主只认 pass / append（after-tools）/ revise（before-delivery）；content 非空且 ≤ 16384 码元，
+ * display 只能是 hidden / visible / collapsed。fail / cancel / undefined 一律返回 undefined，
+ * 让宿主记为未通过（skipped 或 cancelled），不冒充 pass，也不把 entries 泄露给宿主。
+ */
+function toNativeReviewResult(result, phase) {
+  if (!result || typeof result !== "object") return undefined;
+  if (result.action === "pass") return { action: "pass" };
+  const expected = phase === "delivery" ? "revise" : "append";
+  if (result.action !== expected) return undefined;
+  const entry = Array.isArray(result.entries) ? result.entries[0] : null;
+  const content = clipNativeReviewContent(typeof entry?.content === "string" ? entry.content : "");
+  if (!content) return undefined;
+  return { action: expected, content, display: entry?.display === false ? "hidden" : "visible" };
+}
+
+/** 释放一条 hook 注册（原生/旧通道半套注册回滚、按需注册摘除共用）；失败不影响后续回退。 */
+async function disposeHookRegistration(registration) {
+  try {
+    if (typeof registration?.disposeAsync === "function") await registration.disposeAsync();
+    else if (typeof registration === "function") await registration();
+    else if (typeof registration?.dispose === "function") await registration.dispose();
+  } catch {
+    // 回滚失败只影响旧注册对象的释放，不掩盖原注册错误。
+  }
+}
 /**
  * 钩子只给 { sessionId, sessionPath }，没有会话类型标志。宿主把主会话和 session 工具的子对话都写在
  * agents/<agent>/sessions/ 下，agent 工具的子代理写在 agents/<agent>/subagent-sessions/ 下，
@@ -306,14 +453,41 @@ export default defineApp(async (sdk) => {
     st.deliveryReviewing = false;
     st.reviewOwner = null;
     st.deliveryOwner = null;
+    // 只清本会话的原生到点标记；其他会话还要用时全局 after-tools 句柄保留。
+    st.nativeReviewDue = false;
+    st.nativeReviewDueAt = 0;
     clearSessionWaiting(record.id);
+    void disarmNativeAfterToolsReviewerIfIdle();
   }, (pathKey) => pathKey ? state.snapshot().find((row) => pathKeyOf(row.sessionId) === pathKey)?.sessionId : null);
   const validateConfig = (cfg) => control.validate(cfg);
   const controlStale = (cfg) => control.stale(cfg);
   const keyFor = (cfg) => cfg?.control?.record.key;
   const disabledResult = () => ({ action: "pass" });
-  /** 两个 Early 钩子是否都注册成功（热补丁宿主才认这两个词）；注册成功不等于已授权。 */
-  let syncHooksReady = false;
+  // 同步审阅通道状态与原生注册句柄（值在下方声明，函数内引用）
+  /** 同步审阅通道：native（原生 agent/review-*，1.6.75+）优先，旧热补丁通道回退；none 表示两者都注册失败。 */
+  let syncChannel = "none";
+  /** 原生通道注册时传给宿主的选项（maxRevisions / timeoutMs）；旧通道为 null。 */
+  let syncOptions = null;
+  /** 原生 after-tools 的注册模式：always（常驻）/ on-demand（到审阅点才注册）/ none。 */
+  let nativeAfterToolsMode = "none";
+  let nativeDisarmTimer = null;
+  /** 原生 after-tools 回调在途数：决定全局句柄能否安全摘除（摘除会 abort 在途回调）。 */
+  let nativeAfterToolsInFlight = 0;
+  /** 最近一次原生 after-tools 回调结束时刻：300ms 摘除宽限，避免别的会话换轮立即摘掉刚返回的结果句柄。 */
+  let nativeAfterToolsLastDoneAt = 0;
+  /** 当前原生 after-tools / before-delivery 注册句柄；用于按需注册与设置变更时摘除。 */
+  let nativeAfterToolsHandle = null;
+  let nativeAfterToolsArming = null;
+  let nativeDeliveryHandle = null;
+  /** 启动时探测到的 app/hooks.tools-post-execute 授权：true 已授权 / false 明确未授权 / null 未确认（台账读不到或缺行）。
+   *  只有 true 才能用 post-execute 计数驱动原生按需注册；null 保守不挂，但不冒充 denied。 */
+  let nativePostExecAuthorized = null;
+  /** tools/post-execute 钩子是否注册成功：途中定期审阅的同步计数与后台计数共用这个钩子。 */
+  let postExecuteAvailable = false;
+  /** 原生通道注册选项：传给宿主 RUr.decide 的 extras（maxRevisions 上限 2，timeoutMs 上限 180s）。 */
+  const nativeSyncOptions = { maxRevisions: NATIVE_REVIEW_MAX_REVISIONS, timeoutMs: NATIVE_REVIEW_TIMEOUT_MAX_MS };
+  /** 最近一次实际生效的预算来源：native-deadline / host-declared / default-estimate / env-estimate。 */
+  let lastBudgetSource = null;
   /** 最近一次从钩子载荷里实收到的宿主审阅策略声明（V3.0 不传，V3.0.1 计划由宿主显式传入）。 */
   let lastHostPolicy = { declared: false, valid: false, policy: null, error: null };
 
@@ -333,24 +507,27 @@ export default defineApp(async (sdk) => {
   }
 
   /**
-   * 查宿主权限台账里某个能力词的实际授权状态。响应形状：{ capabilities: [{ capability, status, enforcement }] }，
-   * 1.6.73 的 review hook 只查 App 全局持久层：always 表示已授权，denied / not_asked 表示未授权。
-   * session 不能证明本钩子的全局授权，不传猜测的会话 ID。旧宿主没有这个接口、响应形状不认识
-   * 或没有对应行时返回未知（known:false），调用方不得把“注册成功”当“已授权”。
+   * 读一次宿主权限台账（app:capabilities）：响应形状 { capabilities: [{ capability, status, enforcement }] }。
+   * review hook 的派发只查 App 全局持久层：always 表示已授权，denied / not_asked 表示未授权。
+   * session 不能证明全局授权，不传猜测的会话 ID。响应形状不认识时返回 rows: null。
    */
-  async function probeCapability(capability) {
-    if (typeof sdk.capabilities?.get !== "function") {
-      return { known: false, authorized: null, status: "unknown", enforcement: null, reason: "capabilities.get unavailable" };
-    }
+  async function readCapabilityRows() {
+    if (typeof sdk.capabilities?.get !== "function") return { rows: null, reason: "capabilities.get unavailable" };
     let response;
     try {
       response = await sdk.capabilities.get({});
     } catch (error) {
-      return { known: false, authorized: null, status: "unknown", enforcement: null, reason: reasonOf(error) };
+      return { rows: null, reason: reasonOf(error) };
     }
     const rows = Array.isArray(response?.capabilities) ? response.capabilities : null;
+    if (!rows) return { rows: null, reason: "unexpected response shape" };
+    return { rows, reason: null };
+  }
+
+  /** 从已读到的能力行里取某一项的授权判定；缺行、形状不认识一律未知（不把注册成功当已授权）。 */
+  function probeRow(rows, capability, fallbackReason) {
     if (!rows) {
-      return { known: false, authorized: null, status: "unknown", enforcement: null, reason: "unexpected response shape" };
+      return { known: false, authorized: null, status: "unknown", enforcement: null, reason: fallbackReason || "capability ledger unavailable" };
     }
     const row = rows.find((item) => item && item.capability === capability);
     if (!row) {
@@ -373,61 +550,183 @@ export default defineApp(async (sdk) => {
   }
 
   /**
+   * 阶段级可读原因（供设置页与统计展示）：
+   * - tools/post-execute 同时驱动同步按需注册与后台定期计数，缺少它时不能把同步不可用说成「退回后台」；
+   * - 授权未确认只说不宣称生效、不贸然启用后台补审以避免重复。
+   */
+  function phaseReasonText(phase, reason, postExecOk) {
+    switch (reason) {
+      case "post-execute-unavailable":
+        return "缺少 tools/post-execute 钩子（注册失败）：同步计数与后台计数共用这个钩子，当前途中定期审阅不可用；检查权限后重载App";
+      case "post-execute-not-authorized":
+        return "未获 app/hooks.tools-post-execute 授权：同步计数与后台审阅共用该钩子，当前同步与后台途中审阅都不可用；检查权限后重载App";
+      case "post-execute-unconfirmed":
+        return "app/hooks.tools-post-execute 授权未确认：暂不注册途中审阅；后台是否可用取决于实际授权；检查权限后重载App";
+      case "hooks-not-registered":
+        if (phase === "delivery") return "同步钩子未注册，最终答复改试后台交付审阅（仍需 messages/post-assistant 钩子可用）";
+        return postExecOk === true ? "同步钩子未注册，途中审阅改试后台路径（仍需 tools/post-execute 可用且已授权）" : "同步钩子未注册且 tools/post-execute 不可用：当前途中定期审阅不可用";
+      case "delivery-not-registered":
+        if (phase === "review") return "原生交付前审阅注册未挂上：途中轮次守卫依赖它，途中审阅改试后台路径（仍需 tools/post-execute 可用且已授权）";
+        return "原生交付前审阅未挂上，最终答复改试后台交付审阅（仍需 messages/post-assistant 钩子可用）";
+      case "not-authorized":
+        if (phase === "delivery") return "同步钩子未授权，最终答复改试后台交付审阅（仍需 messages/post-assistant 钩子可用）";
+        return postExecOk === true ? "同步钩子未授权，途中审阅改试后台路径（仍需 tools/post-execute 可用且已授权）" : "同步钩子未授权且 tools/post-execute 不可用：当前途中定期审阅不可用";
+      case "capability-unconfirmed":
+        return "授权未确认：不宣称已生效，也不贸然启用后台补审以避免重复；后续事件会重新探测，本次可能未经审阅";
+      case "no-sync-phase":
+        return "当前没有可由同步通道接管的阶段";
+      default:
+        return null;
+    }
+  }
+
+  /**
    * 审阅运行时统一判定（同步/后台路径、stats、设置页共用）：
-   * - 注册成功（syncHooksRegistered）只说明钩子挂上了，不说明用户授权了 app/hooks.agent-pre-step；
-   * - 能可靠读到授权：已授权 → active（同步路径接管）；未授权 → fallback（后台路径接管）；
-   * - 读不到/形状不认识 → unconfirmed：不宣称生效，也不贸然退回后台（避免与真实在跑的同步钩子重复审阅）。
+   * - 注册成功（syncHooksRegistered）只说明钩子挂上了，不说明用户授了权；
+   * - 按启用阶段分别判定：原生通道定期审阅看 review-after-tools + review-append，交付前审阅再加
+   *   review-before-delivery + review-revise；旧通道两个词都看 app/hooks.agent-pre-step；
+   * - 启用阶段全部已授权 → active；任一必需项明确未授权 → fallback；读不到 / 缺行 → unconfirmed，
+   *   不宣称生效，也不贸然退回后台（避免与真实在跑的同步钩子重复审阅）；
+   * - 每个阶段另给 status（off / active / fallback / unconfirmed）、reason 与可读 reasonText，供设置页按阶段展示；
+   *   整体 syncStatus 只为兼容保留，不能用一个阶段的结果代表全部后台。
    */
   async function resolveReviewRuntime(cfg) {
-    const registered = syncHooksReady === true;
-    const syncEnabled = cfg?.syncReview === true;
-    const capability =
-      registered && syncEnabled
-        ? await probeCapability(SYNC_REVIEW_CAPABILITY)
-        : {
-            known: false,
-            authorized: null,
-            status: "unknown",
-            enforcement: null,
-            reason: registered ? "sync-review-disabled" : "hooks-not-registered",
-          };
+    const channel = syncChannel;
+    const registered = channel !== "none";
+    const periodic = cfg?.mode === "periodic";
+    const syncEnabled = periodic;
+    // 原生通道的定期审阅只在 after-tools 能静默按需注册时由同步通道接管（需开启交付前审阅与 tools/post-execute 授权）；
+    // 否则不注册 after-tools，定期审阅阶段交回后台路径（否则每步都会冒一条「已跳过审阅」）。
+    const nativeReviewReady = channel !== "native" || nativeAfterToolsMode !== "none";
+    // claimEnabled 必须同时要求“通道真的注册上了”：channel=none 时两阶段都不得宣称由同步接管，
+    // 否则后台 handlePostExecute / handlePostAssistant 会被误挡。
+    const claimBase = periodic && registered;
+    const phaseDefs = [
+      { phase: "review", policyEnabled: periodic, claimEnabled: claimBase && nativeReviewReady },
+      { phase: "delivery", policyEnabled: periodic, claimEnabled: claimBase && (channel !== "native" || nativeDeliveryHandle !== null) },
+    ];
+    // 原生定期审阅未启用而交回后台的原因（只对已注册的原生通道有意义；channel=none 走 hooks-not-registered）。
+    const nativeReviewBlocked = channel === "native" && periodic && !nativeReviewReady;
+    const phaseCaps = channel === "native" ? NATIVE_PHASE_CAPABILITIES : LEGACY_PHASE_CAPABILITIES;
+    const needed = new Set();
+    for (const def of phaseDefs) if (def.claimEnabled) for (const cap of phaseCaps[def.phase]) needed.add(cap);
+
+    let rows = null;
+    let probeFallbackReason = "hooks-not-registered";
+    if (registered && needed.size) {
+      const read = await readCapabilityRows();
+      rows = read.rows;
+      probeFallbackReason = read.reason || "capability ledger unavailable";
+    } else if (registered && syncEnabled) {
+      probeFallbackReason = "no-enabled-review-phase";
+    } else if (registered) {
+      probeFallbackReason = "sync-review-disabled";
+    }
+
+    const probes = {};
+    for (const cap of needed) probes[cap] = probeRow(rows, cap, probeFallbackReason);
+
+    const phases = {};
+    for (const def of phaseDefs) {
+      const caps = phaseCaps[def.phase];
+      if (!def.policyEnabled) {
+        phases[def.phase] = { policyEnabled: false, enabled: false, claimed: false, denied: false, authorized: null, capabilities: caps, status: "off", reason: null, reasonText: null };
+        continue;
+      }
+      // 同步通道不接管该阶段时：策略仍启用，但阶段状态是 fallback，并给出具体原因。
+      if (!def.claimEnabled) {
+        const reason = (nativeReviewBlocked && def.phase === "review" && nativeReviewBlockReason(cfg))
+          || (!registered ? "hooks-not-registered" : channel === "native" && def.phase === "delivery" ? "delivery-not-registered" : "no-sync-phase");
+        phases[def.phase] = {
+          policyEnabled: true, enabled: false, claimed: false, denied: false, authorized: null, capabilities: caps,
+          status: "fallback", reason, reasonText: phaseReasonText(def.phase, reason, postExecuteAvailable),
+        };
+        continue;
+      }
+      const list = caps.map((cap) => probes[cap]);
+      const unknown = list.some((p) => p.authorized === null);
+      const denied = list.some((p) => p.authorized === false);
+      const authorized = denied ? false : unknown ? null : true;
+      const status = denied ? "fallback" : unknown ? "unconfirmed" : "active";
+      const reason = denied ? "not-authorized" : unknown ? "capability-unconfirmed" : null;
+      phases[def.phase] = {
+        policyEnabled: true, enabled: true, claimed: authorized !== false, denied, authorized, capabilities: caps,
+        status, reason, reasonText: reason ? phaseReasonText(def.phase, reason, postExecuteAvailable) : null,
+      };
+    }
+
+    const enabledPhases = phaseDefs.filter((def) => def.claimEnabled).map((def) => phases[def.phase]);
+    const anyDenied = enabledPhases.some((p) => p.denied === true);
+    const anyUnknown = enabledPhases.some((p) => p.authorized === null);
+
     let syncStatus = "off";
     let fallbackReason = null;
     if (syncEnabled) {
       if (!registered) {
         syncStatus = "fallback";
         fallbackReason = "hooks-not-registered";
-      } else if (capability.authorized === false) {
+      } else if (anyDenied) {
         syncStatus = "fallback";
         fallbackReason = "not-authorized";
-      } else if (capability.authorized === true) {
-        syncStatus = "active";
-      } else {
+      } else if (anyUnknown) {
         syncStatus = "unconfirmed";
+      } else if (enabledPhases.length === 0) {
+        // 没有可接管的同步阶段：原生定期审阅因此不启用，退回后台定期审阅。
+        syncStatus = "fallback";
+        fallbackReason =
+          (nativeReviewBlocked && nativeReviewBlockReason(cfg)) ||
+          (channel === "native" ? "native-review-not-applicable" : "no-sync-phase");
+      } else {
+        syncStatus = "active";
       }
     }
-    const reviewMayBeSkipped = syncStatus === "unconfirmed" && cfg?.mode !== "off" && (cfg?.mode === "periodic" || cfg?.deliveryReview === true);
+    const reviewBlockReason = nativeReviewBlocked ? nativeReviewBlockReason(cfg) : null;
+
+    const requiredProbes = [...needed].map((cap) => probes[cap]).filter(Boolean);
+    let syncAuthorization = "unknown";
+    if (requiredProbes.length === 0) syncAuthorization = registered && syncEnabled ? "always" : "unknown";
+    else if (anyDenied) syncAuthorization = requiredProbes.find((p) => p.authorized === false)?.status || "unknown";
+    else if (requiredProbes.every((p) => p.authorized === true)) syncAuthorization = "always";
+    const syncAuthorized = requiredProbes.length === 0 ? (registered && syncEnabled ? true : null) : anyDenied ? false : anyUnknown ? null : true;
+    const syncEnforcement = requiredProbes.find((p) => p.enforcement)?.enforcement ?? null;
+    const unknownProbe = requiredProbes.find((p) => p.authorized === null);
+    const syncProbeReason = unknownProbe?.reason || (requiredProbes.length === 0 ? probeFallbackReason : null);
+
+    const anyUnconfirmed = Object.values(phases).some((p) => p.status === "unconfirmed");
+    const reviewMayBeSkipped = anyUnconfirmed;
     if (reviewMayBeSkipped) {
-      await log(`hana-advisor-mode: 同步审阅权限探测未确认（${capability.reason || capability.status}）；本次可能未经审阅。为避免重复暂不启用后台补审；后续事件重新探测，可检查权限或手动关闭同步审阅。`);
+      await log(`hana-advisor-mode: 同步审阅权限探测未确认（${syncProbeReason || syncAuthorization}）；本次可能未经审阅。为避免重复暂不启用后台补审；后续事件重新探测，可检查应用权限或切换介入方式结束周期审阅。`);
     }
     return {
       counterUnit: COUNTER_UNIT,
       syncReview: syncEnabled,
+      /** 当前生效的同步通道：native（宿主原生审阅）/ legacy（旧热补丁通道）/ none。 */
+      syncChannel: channel,
+      /** 原生 after-tools 的注册模式：on-demand（到阈值才注册）/ none（不注册，定期审阅走后台）；旧通道/未注册时为 none。 */
+      afterToolsRegistration: channel === "native" ? nativeAfterToolsMode : "none",
+      /** 原生定期审阅未启用而改走后台的原因：post-execute-unavailable / post-execute-not-authorized；其他情况 null。 */
+      reviewBlockReason,
+      /** tools/post-execute 钩子是否注册成功：途中定期审阅的同步计数与后台计数共用它。 */
+      postExecuteRegistered: postExecuteAvailable === true,
       syncHooksRegistered: registered,
-      syncCapability: SYNC_REVIEW_CAPABILITY,
-      syncAuthorization: capability.known ? capability.status : "unknown",
-      syncAuthorized: capability.authorized,
-      syncEnforcement: capability.enforcement ?? null,
+      /** 主授权词：原生看 app/hooks.review-after-tools，旧通道看 app/hooks.agent-pre-step。 */
+      syncCapability: channel === "native" ? "app/hooks.review-after-tools" : SYNC_REVIEW_CAPABILITY,
+      syncCapabilities: [...needed],
+      syncAuthorization,
+      syncAuthorized,
+      syncEnforcement,
       syncStatus,
       fallbackReason,
-      syncProbeReason: capability.reason,
+      syncProbeReason,
       reviewMayBeSkipped,
       authorizationScope: "app-global",
-      recovery: reviewMayBeSkipped ? "reprobe-next-event-or-disable-sync" : null,
+      recovery: reviewMayBeSkipped ? "reprobe-next-event-or-change-mode" : null,
+      /** 分阶段登记：status（off / active / fallback / unconfirmed）+ reason / reasonText；claimed 表示该阶段由同步通道接管（含未确认），denied 表示明确未授权。 */
+      syncPhases: phases,
       /** 只保留同步路径归属以避免双审；unknown 不保证宿主实际派发或本次已审阅。 */
-      syncClaimed: syncEnabled && registered && capability.authorized !== false,
-      /** 同步路径是否确实被授权（用于调用入口拒绝执行）。 */
-      syncDenied: capability.authorized === false,
+      syncClaimed: syncEnabled && registered && enabledPhases.some((p) => p.claimed === true),
+      /** 任一启用阶段明确未授权（供调用入口拒绝执行）。 */
+      syncDenied: anyDenied,
     };
   }
 
@@ -475,6 +774,8 @@ export default defineApp(async (sdk) => {
       if (st.pendingNotice) st.stats.dropped += 1;
       st.pendingAdvice = null;
       st.pendingNotice = null;
+      st.nativeReviewDue = false;
+      st.nativeReviewDueAt = 0;
       st.reviewOwner = null;
       st.deliveryOwner = null;
       st.reviewing = false;
@@ -857,11 +1158,14 @@ export default defineApp(async (sdk) => {
           const requestView = hasSessionContent
             ? { toolName: "advisor", focus: args?.focus, source: "session-entries", leafId }
             : null;
+          // 最近一条用户消息的稳定条目 id；定位不唯一或缺失时为 null（由投影按三态记为未核实）。
+          const requestTargetId = requestTarget(messages)?.id ?? null;
           const input = buildAdvisorInput(messages, {
             cfg,
             target,
             focus: args?.focus,
             requestView,
+            requestTargetId,
             promptFn: acceptancePrompt,
           });
           const projection = input.projection;
@@ -1079,6 +1383,9 @@ export default defineApp(async (sdk) => {
     const cfg = await config.read({ fresh: true });
     setToolWanted(validateConfig(cfg) ? cfg : null);
     await syncAdvisorTool();
+    if (validateConfig(cfg)) {
+      await syncNativeRegistrations(cfg);
+    }
     if (validateConfig(cfg) && cfg.mode === "off") {
       cancelAllRequests("cancelled");
       clearAllPendingReviews();
@@ -1103,8 +1410,6 @@ export default defineApp(async (sdk) => {
     "toolResultMaxChars",
     "keepRecentMessages",
     "debug",
-    "deliveryReview",
-    "syncReview",
     "turnTokenBudget",
     "sessionTokenBudget",
   ];
@@ -1160,23 +1465,34 @@ export default defineApp(async (sdk) => {
         toolResultMaxChars: cfg.toolResultMaxChars,
         keepRecentMessages: cfg.keepRecentMessages,
         debug: cfg.debug,
-        deliveryReview: cfg.deliveryReview,
-        syncReview: cfg.syncReview,
         turnTokenBudget: cfg.turnTokenBudget,
         sessionTokenBudget: cfg.sessionTokenBudget,
       },
       runtime: {
         counterUnit: runtime.counterUnit,
+        syncChannel: runtime.syncChannel,
+        afterToolsRegistration: runtime.afterToolsRegistration,
+        reviewBlockReason: runtime.reviewBlockReason,
+        /** tools/post-execute 钩子是否注册成功：途中定期审阅的同步计数与后台计数共用它。 */
+        postExecuteRegistered: runtime.postExecuteRegistered,
         syncHooksRegistered: runtime.syncHooksRegistered,
         syncStatus: runtime.syncStatus,
         syncCapability: runtime.syncCapability,
+        syncCapabilities: runtime.syncCapabilities,
         syncAuthorization: runtime.syncAuthorization,
         syncAuthorized: runtime.syncAuthorized,
+        syncPhases: {
+          review: { ...runtime.syncPhases.review },
+          delivery: { ...runtime.syncPhases.delivery },
+        },
+        syncOptions: syncOptions ? { ...syncOptions } : null,
         fallbackReason: runtime.fallbackReason,
         syncProbeReason: runtime.syncProbeReason,
         reviewMayBeSkipped: runtime.reviewMayBeSkipped,
         authorizationScope: runtime.authorizationScope,
         recovery: runtime.recovery,
+        /** 最近一次实际生效的预算来源：native-deadline / host-declared / default-estimate / env-estimate。 */
+        budgetSource: lastBudgetSource,
         /** 本次宿主策略：只在实收声明后才有值；V2/V3.0 未声明时 declared 为 false。 */
         hostPolicy: {
           declared: lastHostPolicy.declared === true,
@@ -1211,7 +1527,7 @@ export default defineApp(async (sdk) => {
       } else if (key === "advisorThinkingLevel") {
         if (value !== "" && !THINKING_LEVELS.includes(value)) return { error: "思考档次取值非法" };
         patch.advisorThinkingLevel = value;
-      } else if (key === "debug" || key === "deliveryReview" || key === "syncReview") {
+      } else if (key === "debug") {
         if (typeof value !== "boolean") return { error: `${key} 必须是布尔值` };
         patch[key] = value;
       } else {
@@ -1244,6 +1560,7 @@ export default defineApp(async (sdk) => {
       setToolWanted(cfg);
       await syncAdvisorTool();
       if (!validateConfig(cfg)) throw new Error("读取设置失败，状态未确认");
+      await syncNativeRegistrations(cfg);
       if (cfg.mode === "off") {
         cancelAllRequests("cancelled");
         clearAllPendingReviews();
@@ -1729,9 +2046,15 @@ export default defineApp(async (sdk) => {
       return undefined;
     }
 
-    // Early 同步审阅接管时（已注册且未被可靠判定为未授权），旧的后台审阅路径不再计数、不再发起。
-    const runtime = cfg.syncReview ? await resolveReviewRuntime(cfg) : null;
-    if (runtime?.syncClaimed) {
+    // Early 同步审阅接管时（该阶段已注册且未被可靠判定为未授权），旧的后台审阅路径不再计数、不再发起。
+    // 例外：原生通道的按需模式，由这里的 tools/post-execute 负责计数并在到点时注册 after-tools reviewer。
+    const runtime = cfg.mode === "periodic" ? await resolveReviewRuntime(cfg) : null;
+    const onDemandNative =
+      syncChannel === "native" &&
+      nativeAfterToolsMode === "on-demand" &&
+      runtime?.syncChannel === "native" &&
+      runtime?.syncPhases?.review?.claimed === true;
+    if (runtime?.syncPhases?.review?.claimed && !onDemandNative) {
       if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} skipped=sync-review status=${runtime.syncStatus} count=unchanged`);
       return undefined;
     }
@@ -1757,6 +2080,22 @@ export default defineApp(async (sdk) => {
         await log(
           `hana-advisor-mode debug: tool=${toolName} counted=1 count=${st.toolCount} every=${cfg.reviewEverySteps} error=${invocation?.isError === true}`,
         );
+      }
+
+      // 原生按需模式：到达审阅点才把 after-tools reviewer 注册到宿主，平时不注册（宿主也就不会每步发 skipped）。
+      if (onDemandNative) {
+        const every = cfg.reviewEverySteps;
+        const crossed = Math.floor(st.toolCount / every) > Math.floor((st.toolCount - 1) / every);
+        if (crossed && !st.reviewing) {
+          st.nativeReviewDue = true;
+          st.nativeReviewDueAt = Date.now();
+          await armNativeAfterToolsReviewer();
+          scheduleNativeDisarmForPending();
+          if (cfg.debug) await log(`hana-advisor-mode debug: native after-tools armed count=${st.toolCount} every=${every}`);
+        } else if (cfg.debug) {
+          await log(`hana-advisor-mode debug: native after-tools waiting count=${st.toolCount} every=${every}${st.reviewing ? " reviewing" : ""}`);
+        }
+        return undefined;
       }
 
       // 1) 把上一次后台审阅的战果送出去。先读一次会话核对它是不是上一轮留下的，不等顾问，不碰宿主 30 秒钩子上限。
@@ -2223,12 +2562,12 @@ export default defineApp(async (sdk) => {
     if (!cfg) return undefined;
     setToolWanted(cfg);
     void syncAdvisorTool();
-    // Early 同步审阅接管时（已注册且未被可靠判定为未授权），不再走后台交付审阅（避免与 before-delivery 重复审）。
-    if (cfg.syncReview) {
+    // Early 同步审阅接管时（该阶段已注册且未被可靠判定为未授权），不再走后台交付审阅（避免与同步通道重复审）。
+    if (cfg.mode === "periodic") {
       const runtime = await resolveReviewRuntime(cfg);
-      if (runtime.syncClaimed) return undefined;
+      if (runtime.syncPhases?.delivery?.claimed) return undefined;
     }
-    if (!cfg.deliveryReview || cfg.mode === "off") return undefined;
+    if (cfg.mode !== "periodic") return undefined;
 
     if (!validateConfig(cfg) || cfg.sessionAdvisor === "off") return undefined;
     const st = state.for(keyFor(cfg));
@@ -2471,9 +2810,17 @@ export default defineApp(async (sdk) => {
     }
   }
 
-  /** agent/pre-request：工具步骤到点后同步等顾问，建议由宿主持久追加并继续下一步。 */
-  async function handlePreRequest(invocation) {
-    if (!syncHooksReady) return undefined;
+  /**
+   * agent/pre-request（旧热补丁通道）与 agent/review-after-tools（宿主原生通道）：
+   * 工具步骤到点后同步等顾问，由宿主交付追加并继续下一步。两条通道共用本函数，只有输入来源与返回形状不同。
+   */
+  async function handlePreRequest(invocation, options = {}) {
+    if (syncChannel === "none") return undefined;
+    const source = options.source === "native" ? "native" : "legacy";
+    // 会话级关闭：原生通道返回 undefined（宿主记 skipped，不会说成“审阅通过”）；旧通道保持 pass。
+    const disabled = () => (source === "native" ? undefined : disabledResult());
+    const phase = source === "native" ? NATIVE_REVIEW_WORDS.review : LEGACY_REVIEW_WORDS.review;
+    const tag = source === "native" ? "sync after-tools" : "sync pre-request";
     const receivedAt = Date.now();
     const sessionId = invocation?.session?.sessionId || null;
     const sessionPath = invocation?.session?.sessionPath || null;
@@ -2481,69 +2828,88 @@ export default defineApp(async (sdk) => {
     if (isSubagentSession(sessionPath)) return undefined;
 
     const ticket = control.ticket();
-    const cfg = await readConfirmedConfig("agent/pre-request", invocation?.session, ticket);
+    const cfg = await readConfirmedConfig(phase, invocation?.session, ticket);
     if (!cfg && ticket !== control.ticket()) return disabledResult();
     if (!cfg) return controlStale(cfg) ? disabledResult() : configChangedResult();
     setToolWanted(cfg);
     void syncAdvisorTool();
-    if (cfg.sessionAdvisor === "off") return disabledResult();
-    if (!cfg.syncReview || cfg.mode !== "periodic") {
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request skipped reason=config mode=${cfg.mode}`);
+    if (cfg.sessionAdvisor === "off") return disabled();
+    if (cfg.mode !== "periodic") {
+      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=config mode=${cfg.mode}`);
       return undefined;
     }
 
-    // 注册成功不等于已授权：能可靠读到授权且未授权时交给后台路径接管（不在这里计数）。
+    // 注册成功不等于已授权：该阶段能可靠读到授权且未授权时交给后台路径接管（不在这里计数）。
     const runtime = await resolveReviewRuntime(cfg);
-    if (runtime.syncDenied) {
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request skipped reason=not-authorized count=unchanged`);
+    if (runtime.syncPhases?.review?.denied) {
+      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=not-authorized count=unchanged`);
       return undefined;
     }
-    // 宿主策略只在实收声明后使用；未声明时按估算走。
-    const hostPolicy = readHostPolicy(invocation, "agent/pre-request");
+    // 宿主策略只在实收声明后使用；原生通道不传 reviewPolicy，改用载荷里的绝对 deadlineMs。
+    const hostPolicy = source === "native" ? NO_HOST_POLICY : readHostPolicy(invocation, phase);
+    if (source === "native") lastHostPolicy = NO_HOST_POLICY;
+    const nativeDeadlineMs = source === "native" && Number.isFinite(invocation?.deadlineMs) ? invocation.deadlineMs : null;
 
     if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
-    if (cfg.sessionAdvisor === "off") return disabledResult();
+    if (cfg.sessionAdvisor === "off") return disabled();
     const results = Array.isArray(invocation?.toolResults) ? invocation.toolResults : [];
     // 本 App 自己的 advisor 结果（含 tool_call 桥接）不计入批次；纯 assistant 消息（无工具结果）也不计。
     const countedResults = results.filter((result) => !isOwnToolInvocation(result));
     if (countedResults.length === 0) {
       if (cfg.debug) {
-        await log(`hana-advisor-mode debug: sync pre-request batch=0 raw=${results.length} skipped=no-counted-tool-results`);
+        await log(`hana-advisor-mode debug: ${tag} batch=0 raw=${results.length} skipped=no-counted-tool-results`);
       }
       return undefined;
     }
 
     const key = keyFor(cfg);
     const st = state.for(key);
-    const before = st.toolCount;
-    const after = before + countedResults.length;
-    st.toolCount = after;
     const every = cfg.reviewEverySteps;
-    const crossed = Math.floor(after / every) > Math.floor(before / every);
-    if (cfg.debug) {
-      await log(
-        `hana-advisor-mode debug: sync pre-request batch=${countedResults.length} raw=${results.length} count=${before}->${after} every=${every} crossed=${crossed} error=${countedResults.some((result) => result?.isError === true)}`,
-      );
+    // 原生按需模式：计数已由 tools/post-execute 完成，这里只消费到点标记（nativeReviewDue），不再重复计数。
+    const nativeOnDemand = source === "native" && nativeAfterToolsMode === "on-demand";
+    let after;
+    if (nativeOnDemand) {
+      if (!st.nativeReviewDue) {
+        if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=not-due count=${st.toolCount} every=${every}`);
+        return undefined;
+      }
+      st.nativeReviewDue = false;
+      st.nativeReviewDueAt = 0;
+      after = st.toolCount;
+      if (cfg.debug) {
+        await log(`hana-advisor-mode debug: ${tag} armed batch=${countedResults.length} raw=${results.length} count=${after} every=${every}`);
+      }
+      void store.save();
+    } else {
+      const before = st.toolCount;
+      after = before + countedResults.length;
+      st.toolCount = after;
+      const crossed = Math.floor(after / every) > Math.floor(before / every);
+      if (cfg.debug) {
+        await log(
+          `hana-advisor-mode debug: ${tag} batch=${countedResults.length} raw=${results.length} count=${before}->${after} every=${every} crossed=${crossed} error=${countedResults.some((result) => result?.isError === true)}`,
+        );
+      }
+      void store.save();
+      if (!crossed) return undefined;
     }
-    void store.save();
-    if (!crossed) return undefined;
 
     if (st.reviewing) {
       st.stats.skipped += 1;
       st.stats.notTriggered += 1;
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request skipped reason=reviewing count=${after} every=${every}`);
+      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=reviewing count=${after} every=${every}`);
       void store.save();
       return undefined;
     }
     if (!gate.tryAcquire()) {
       st.stats.skipped += 1;
       st.stats.notTriggered += 1;
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request skipped reason=concurrency count=${after} every=${every}`);
+      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=concurrency count=${after} every=${every}`);
       void store.save();
       return undefined;
     }
     if (cfg.debug) {
-      await log(`hana-advisor-mode debug: sync pre-request triggered count=${after} every=${every} threshold=${Math.floor(after / every)}`);
+      await log(`hana-advisor-mode debug: ${tag} triggered count=${after} every=${every} threshold=${Math.floor(after / every)}`);
     }
 
     const reviewOwner = Symbol("review");
@@ -2552,8 +2918,10 @@ export default defineApp(async (sdk) => {
     const turn = st.turn;
     const startedAt = Date.now();
     const sessionRef = { sessionId, sessionPath };
-    // 共用预算函数：从收到事件开始计时，扣除配置与权限探测耗时；宿主声明策略时优先用宿主上限。
-    const hookBudget = resolveHookBudget({ cfgTimeoutMs: cfg.timeoutMs, elapsedMs: Date.now() - receivedAt, hostPolicy });
+    // 共用预算函数：旧通道从收到事件开始计时、扣除配置与权限探测耗时；原生通道用宿主给的绝对 deadlineMs；
+    // 宿主声明 reviewPolicy 时优先用宿主上限。
+    const hookBudget = resolveHookBudget({ cfgTimeoutMs: cfg.timeoutMs, elapsedMs: Date.now() - receivedAt, hostPolicy, nativeDeadlineMs });
+    lastBudgetSource = hookBudget.source;
     if (!hookBudget.sufficient) {
       // 剩余预算不足最低调用预算：不启动模型，记 insufficient_budget，按未完成放行。
       st.stats.skipped += 1;
@@ -2732,7 +3100,7 @@ export default defineApp(async (sdk) => {
       const fittedEntry = reviewEntry({
         customType: TRUSTED_PATROL_CUSTOM_TYPE,
         content: buildPatrolText(result.text, { first: !st.notified, sync: true }),
-        phase: "agent/pre-request",
+        phase: source === "native" ? NATIVE_REVIEW_WORDS.review : LEGACY_REVIEW_WORDS.review,
         round: Number.isInteger(invocation?.round) && invocation.round >= 0 ? invocation.round : 0,
         meta: { model: result.model, truncated: outcome === "truncated" },
       });
@@ -2744,7 +3112,7 @@ export default defineApp(async (sdk) => {
       const entry = fittedEntry.entry;
       st.notified = true;
       st.stats.injected += 1;
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync pre-request appended chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
+      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} appended chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       return { action: "append", entries: [entry] };
     } catch (error) {
@@ -2778,9 +3146,17 @@ export default defineApp(async (sdk) => {
     }
   }
 
-  /** agent/before-delivery：最终答复前同步审顾问；有实质意见就持久追加并让同一次执行继续修订。 */
-  async function handleBeforeDelivery(invocation) {
-    if (!syncHooksReady) return undefined;
+  /**
+   * agent/before-delivery（旧热补丁通道）与 agent/review-before-delivery（宿主原生通道）：
+   * 最终答复前同步审顾问；有实质意见就让宿主持久追加并让同一次执行继续修订。两条通道共用本函数。
+   */
+  async function handleBeforeDelivery(invocation, options = {}) {
+    if (syncChannel === "none") return undefined;
+    const source = options.source === "native" ? "native" : "legacy";
+    // 会话级关闭：原生通道返回 undefined（宿主记 skipped，不会说成“审阅通过”）；旧通道保持 pass。
+    const disabled = () => (source === "native" ? undefined : disabledResult());
+    const phase = source === "native" ? NATIVE_REVIEW_WORDS.delivery : LEGACY_REVIEW_WORDS.delivery;
+    const tag = source === "native" ? "sync native-delivery" : "sync before-delivery";
     const receivedAt = Date.now();
     const sessionId = invocation?.session?.sessionId || null;
     const sessionPath = invocation?.session?.sessionPath || null;
@@ -2788,32 +3164,35 @@ export default defineApp(async (sdk) => {
     if (isSubagentSession(sessionPath)) return undefined;
 
     const ticket = control.ticket();
-    const cfg = await readConfirmedConfig("agent/before-delivery", invocation?.session, ticket);
+    const cfg = await readConfirmedConfig(phase, invocation?.session, ticket);
     if (!cfg && ticket !== control.ticket()) return disabledResult();
     if (!cfg) return controlStale(cfg) ? disabledResult() : configChangedResult();
     setToolWanted(cfg);
     void syncAdvisorTool();
-    if (cfg.sessionAdvisor === "off") return disabledResult();
-    if (!cfg.syncReview || !cfg.deliveryReview || cfg.mode === "off") return undefined;
+    if (cfg.sessionAdvisor === "off") return disabled();
+    if (cfg.mode !== "periodic") return undefined;
 
-    // 注册成功不等于已授权：可靠读到未授权时直接放行，把交付审阅交给后台路径。
+    // 注册成功不等于已授权：该阶段可靠读到未授权时直接放行，把交付审阅交给后台路径。
     const runtime = await resolveReviewRuntime(cfg);
     if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
-    if (runtime.syncDenied) {
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync before-delivery skipped reason=not-authorized`);
+    if (runtime.syncPhases?.delivery?.denied) {
+      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=not-authorized`);
       return undefined;
     }
-    // 宿主策略只在实收声明后使用；未声明时按估算走。
-    const hostPolicy = readHostPolicy(invocation, "agent/before-delivery");
+    // 宿主策略只在实收声明后使用；原生通道不传 reviewPolicy，改用载荷里的绝对 deadlineMs。
+    const hostPolicy = source === "native" ? NO_HOST_POLICY : readHostPolicy(invocation, phase);
+    if (source === "native") lastHostPolicy = NO_HOST_POLICY;
+    const nativeDeadlineMs = source === "native" && Number.isFinite(invocation?.deadlineMs) ? invocation.deadlineMs : null;
 
     const message = invocation?.message;
     if (!isFinalAssistantMessage(message)) return undefined;
 
     if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
-    if (cfg.sessionAdvisor === "off") return disabledResult();
+    if (cfg.sessionAdvisor === "off") return disabled();
     const hostRound = Number.isInteger(invocation?.round) && invocation.round >= 0 ? invocation.round : null;
-    // 轮次上限：宿主声明的 maxRevisions 优先，否则用 App 自身上限（与 V3 默认 3 一致）。
-    const maxRounds = hostPolicy.valid ? hostPolicy.policy.maxRevisions : EARLY_DELIVERY_MAX_ROUNDS;
+    // 轮次上限：原生通道用注册时传给宿主的 maxRevisions（宿主允许的上限 2）；
+    // 旧通道优先用宿主声明的 maxRevisions，否则用 App 自身上限（与 V3 默认 3 一致）。
+    const maxRounds = source === "native" ? NATIVE_REVIEW_MAX_REVISIONS : hostPolicy.valid ? hostPolicy.policy.maxRevisions : EARLY_DELIVERY_MAX_ROUNDS;
     if (hostRound !== null && hostRound >= maxRounds) {
       await log(`hana-advisor-mode: 交付修订达到上限（${maxRounds} 轮），放行结束；新稿未再验收`);
       return { action: "pass" };
@@ -2835,8 +3214,10 @@ export default defineApp(async (sdk) => {
     const turn = st.turn;
     const startedAt = Date.now();
     const sessionRef = { sessionId, sessionPath };
-    // 共用预算函数：从收到事件开始计时，扣除配置与权限探测耗时；宿主声明策略时优先用宿主上限。
-    const hookBudget = resolveHookBudget({ cfgTimeoutMs: cfg.timeoutMs, elapsedMs: Date.now() - receivedAt, hostPolicy });
+    // 共用预算函数：旧通道从收到事件开始计时、扣除配置与权限探测耗时；原生通道用宿主给的绝对 deadlineMs；
+    // 宿主声明 reviewPolicy 时优先用宿主上限。
+    const hookBudget = resolveHookBudget({ cfgTimeoutMs: cfg.timeoutMs, elapsedMs: Date.now() - receivedAt, hostPolicy, nativeDeadlineMs });
+    lastBudgetSource = hookBudget.source;
     if (!hookBudget.sufficient) {
       // 剩余预算不足最低调用预算：不启动模型，记 insufficient_budget，不签发回执。
       st.stats.skipped += 1;
@@ -2987,7 +3368,7 @@ export default defineApp(async (sdk) => {
           decision: duplicateDecision,
         }, turn);
         if (cfg.debug) {
-          await log(`hana-advisor-mode debug: sync before-delivery skipped duplicate answer (approved=${wasApproved} afterRevision=${afterRevision})`);
+          await log(`hana-advisor-mode debug: ${tag} skipped duplicate answer (approved=${wasApproved} afterRevision=${afterRevision})`);
         }
         // 重复命中一律普通 pass：pass 不携带 entries，也不带 reviewed/outcome。
         return { action: "pass" };
@@ -3117,7 +3498,7 @@ export default defineApp(async (sdk) => {
           return { action: "pass", reviewed: true, outcome: "no_concerns" };
         }
         if (cfg.debug) {
-          await log(`hana-advisor-mode debug: sync before-delivery silent without receipt (${decision.reason || "unknown"})`);
+          await log(`hana-advisor-mode debug: ${tag} silent without receipt (${decision.reason || "unknown"})`);
         }
         return { action: "pass" };
       }
@@ -3127,7 +3508,7 @@ export default defineApp(async (sdk) => {
       const fittedEntry = reviewEntry({
         customType: TRUSTED_DELIVERY_CUSTOM_TYPE,
         content: buildDeliveryText(result.text),
-        phase: "agent/before-delivery",
+        phase,
         round,
         meta: { model: result.model, truncated: outcome === "truncated" },
       });
@@ -3139,7 +3520,7 @@ export default defineApp(async (sdk) => {
       }
       const entry = fittedEntry.entry;
       st.syncDeliveryRevisionRequested = true;
-      if (cfg.debug) await log(`hana-advisor-mode debug: sync before-delivery revise round=${round} chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
+      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} revise round=${round} chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       // 只能称「已请求修订」；无宿主确认不能称「已写入」。
       return { action: "revise", entries: [entry] };
@@ -3196,6 +3577,9 @@ export default defineApp(async (sdk) => {
     const cancelled = cancelSessionRequests(key, "steered");
     // 在任何 await 前推进轮次，取消回包的微任务不能抢先写入新轮最近结果。
     startTurn(state.for(key));
+    // 新一轮开始：只清本会话的到点标记（startTurn 内）。全局 after-tools 句柄仍被其他会话用到时保留，
+    // 不能因 B 换轮摘掉 A 还要用的句柄（摘除会 abort 在途回调）；确无会话再用才摘。
+    if (nativeAfterToolsMode === "on-demand") void disarmNativeAfterToolsReviewerIfIdle();
     if (cancelled > 0) await log(`hana-advisor-mode: 新一轮开始，取消 ${cancelled} 个在途顾问请求`);
     void store.save();
     // 新一轮开始时把输入栏等待状态隐藏（上轮异常中断时也不会遗留「顾问审阅中」）。
@@ -3206,10 +3590,216 @@ export default defineApp(async (sdk) => {
     return undefined;
   }
 
+  // ── 宿主原生审阅通道（1.6.75+）：agent/review-after-tools 与 agent/review-before-delivery ──
+  // 宿主在每一轮带工具结果的助手回合结束后调 after-tools，在无工具调用的最终答复前调 before-delivery。
+  // 宿主负责等待、写审阅消息（hana.app.review）、要求修订与继续执行；本条只负责读载荷、调顾问、返回原生结果。
+  async function handleNativeAfterTools(invocation) {
+    if (syncChannel !== "native") return undefined;
+    const normalized = nativeAfterToolsInvocation(invocation);
+    nativeAfterToolsInFlight += 1;
+    let out;
+    try {
+      out = normalized ? toNativeReviewResult(await handlePreRequest(normalized, { source: "native" }), "review") : undefined;
+      // logger 缓慢也算在途：日志完毕才更新完成时刻并排摘除，中途别的会话换轮不能摘掉尚未返回的句柄。
+      await log(`hana-advisor-mode: 原生审阅返回 word=${NATIVE_REVIEW_WORDS.review} revision=${invocation?.revision ?? "?"} action=${out?.action ?? "undefined"}`);
+      return out;
+    } finally {
+      // 最外 finally 最后更新：此前仍在途；这里不再有 await，返回值之后才释放在途计数与摘除计时。
+      nativeAfterToolsInFlight = Math.max(0, nativeAfterToolsInFlight - 1);
+      nativeAfterToolsLastDoneAt = Date.now();
+      if (nativeAfterToolsMode === "on-demand") scheduleNativeAfterToolsDisarm();
+    }
+  }
+
+  async function handleNativeBeforeDelivery(invocation) {
+    if (syncChannel !== "native") return undefined;
+    const normalized = nativeBeforeDeliveryInvocation(invocation);
+    if (!normalized) return undefined;
+    const out = toNativeReviewResult(await handleBeforeDelivery(normalized, { source: "native" }), "delivery");
+    await log(`hana-advisor-mode: 原生审阅返回 word=${NATIVE_REVIEW_WORDS.delivery} revision=${invocation?.revision ?? "?"} action=${out?.action ?? "undefined"}`);
+    return out;
+  }
+
+  // ── 原生审阅的按需注册：平时不挂 reviewer，宿主就不会每步调一次并显示“已跳过审阅” ──
+  // after-tools 只在 tools/post-execute 数到阅审阈值时临时挂上，回调返回后摘掉；
+  // 句柄是全局的，所以摘除前要先看还有没有别的会话用到它（到点待派发或在途）。
+  // before-delivery 跟着 periodic 保持注册。
+
+  /** 仍有会话依赖原生 after-tools 句柄：回调在途 / 回调刚结束的摘除宽限 / 未过期的到点待派发（nativeReviewDue）。
+   *  过期的到点标记在此随手清除，且只清过期的那一个；不会常驻挡着摘除。 */
+  function nativeReviewHandleInUse(now = Date.now()) {
+    if (nativeAfterToolsInFlight > 0) return true;
+    if (nativeAfterToolsLastDoneAt > 0 && now - nativeAfterToolsLastDoneAt < NATIVE_REVIEW_DISARM_GRACE_MS) return true;
+    let pending = false;
+    for (const record of control.records()) {
+      const st = state.for(record.key);
+      if (st.nativeReviewDue !== true) continue;
+      const armedAt = typeof st.nativeReviewDueAt === "number" ? st.nativeReviewDueAt : 0;
+      if (armedAt > 0 && now - armedAt < NATIVE_REVIEW_DUE_TTL_MS) pending = true;
+      else {
+        st.nativeReviewDue = false;
+        st.nativeReviewDueAt = 0;
+      }
+    }
+    return pending;
+  }
+
+  /** 下一次可安全摘除的时刻（时间戳）：回调宽限结束与各会话未过期到点标记的到期时刻取早；没有需要等的返回 null。 */
+  function nextNativeDisarmAt(now = Date.now()) {
+    let at = null;
+    if (nativeAfterToolsLastDoneAt > 0) {
+      const graceEnd = nativeAfterToolsLastDoneAt + NATIVE_REVIEW_DISARM_GRACE_MS;
+      if (graceEnd > now) at = graceEnd;
+    }
+    for (const record of control.records()) {
+      const st = state.for(record.key);
+      if (st.nativeReviewDue !== true) continue;
+      const armedAt = typeof st.nativeReviewDueAt === "number" ? st.nativeReviewDueAt : 0;
+      const expiresAt = armedAt > 0 ? armedAt + NATIVE_REVIEW_DUE_TTL_MS : now;
+      if (expiresAt > now && (at === null || expiresAt < at)) at = expiresAt;
+    }
+    return at;
+  }
+
+  /** 按最早的到期时刻重排下一次有界清理（单次定时器，不轮询）；没有可等到期的就交给在途回调的 finally 重排。 */
+  function scheduleNativeDisarmForPending() {
+    if (nativeAfterToolsMode !== "on-demand") return;
+    const now = Date.now();
+    const at = nextNativeDisarmAt(now);
+    if (at === null) return;
+    if (nativeDisarmTimer) clearTimeout(nativeDisarmTimer);
+    nativeDisarmTimer = setTimeout(() => {
+      nativeDisarmTimer = null;
+      void disarmNativeAfterToolsReviewerIfIdle();
+    }, Math.max(1, at - now));
+    nativeDisarmTimer.unref?.();
+  }
+
+  /** 只有没有会话再用时才摘除全局 after-tools 句柄；还有会话用到（含未过期的到点、刚返回的宽限）就按最早到期时刻重排清理。
+   *  模式退出与配置变更走无条件摘除。 */
+  async function disarmNativeAfterToolsReviewerIfIdle() {
+    // 在途回调：它的 finally 会再调 scheduleNativeAfterToolsDisarm 重排。
+    if (nativeAfterToolsInFlight > 0) return false;
+    if (nativeReviewHandleInUse()) {
+      scheduleNativeDisarmForPending();
+      return false;
+    }
+    await disarmNativeAfterToolsReviewer();
+    return true;
+  }
+
+  /** 原生 before-delivery 是否需要保持注册：periodic 自带交付前审阅。 */
+  function nativeDeliveryWanted(cfg) {
+    return syncChannel === "native" && cfg?.mode === "periodic";
+  }
+
+  /** 按配置挂上或摘掉原生 before-delivery reviewer；已有句柄幂等。 */
+  async function ensureNativeDeliveryRegistration(cfg) {
+    if (syncChannel !== "native") return;
+    const wanted = nativeDeliveryWanted(cfg);
+    if (wanted && !nativeDeliveryHandle) {
+      try {
+        nativeDeliveryHandle = await sdk.hooks.onDecision(NATIVE_REVIEW_WORDS.delivery, handleNativeBeforeDelivery, nativeSyncOptions);
+      } catch (error) {
+        nativeDeliveryHandle = null;
+        await log(`hana-advisor-mode: 原生交付前审阅注册失败：${reasonOf(error)}`);
+      }
+    } else if (!wanted && nativeDeliveryHandle) {
+      const handle = nativeDeliveryHandle;
+      nativeDeliveryHandle = null;
+      await disposeHookRegistration(handle);
+    }
+  }
+
+  /** after-tools 按需挂上；已经挂着或正在挂时直接返回。 */
+  async function armNativeAfterToolsReviewer() {
+    if (syncChannel !== "native" || nativeAfterToolsMode === "none") return false;
+    if (nativeAfterToolsHandle) return true;
+    if (nativeAfterToolsArming) return nativeAfterToolsArming;
+    nativeAfterToolsArming = (async () => {
+      try {
+        nativeAfterToolsHandle = await sdk.hooks.onDecision(NATIVE_REVIEW_WORDS.review, handleNativeAfterTools, nativeSyncOptions);
+        // 按需模式兜底：到点标记有 15 分钟有效期，未过期的标记由 scheduleNativeDisarmForPending 按最早到期时刻排一次有界清理。
+        return true;
+      } catch (error) {
+        nativeAfterToolsHandle = null;
+        await log(`hana-advisor-mode: 原生工具后审阅按需注册失败：${reasonOf(error)}`);
+        return false;
+      } finally {
+        nativeAfterToolsArming = null;
+      }
+    })();
+    return nativeAfterToolsArming;
+  }
+
+  /** 摘掉原生 after-tools reviewer（已挂则释放，未挂则无操作）。 */
+  async function disarmNativeAfterToolsReviewer() {
+    if (nativeDisarmTimer) {
+      clearTimeout(nativeDisarmTimer);
+      nativeDisarmTimer = null;
+    }
+    const handle = nativeAfterToolsHandle;
+    nativeAfterToolsHandle = null;
+    if (handle) await disposeHookRegistration(handle);
+  }
+
+  /** 回调返回后延迟一拍再摘：让宿主先拿到本次结果并完成 w() 校验，再释放句柄（立即释放会 abort 在途回调的 signal）。
+   *  其他会话仍到点待派发或在途时保留全局句柄，并按最早到期时刻重排有界清理。 */
+  function scheduleNativeAfterToolsDisarm() {
+    if (nativeAfterToolsMode !== "on-demand") return;
+    scheduleNativeDisarmForPending();
+  }
+
+  /**
+   * after-tools 注册策略：
+   * - on-demand：定期同步审阅开着，且交付前审阅也开着（before-delivery 常驻，宿主会在每轮装入审阅守卫，
+   *   按需挂上的 after-tools 才能在阈值处被调用），且 tools/post-execute 已授权用于计数；
+   * - none：其余情况一律不注册 after-tools。原生 after-tools 没有静默常驻的方式：宿主只在本轮已装入审阅守卫时
+   *   才会调它，而审阅守卫依赖轮次开始前已有 reviewer（即交付前审阅）；常驻注册时宿主会在每个工具结果边界调一次，
+   *   回调返回 undefined 就显示一条「已跳过审阅」，所以没有守卫场景直接交给后台定期审阅，不注册。
+   */
+  function nativeAfterToolsStrategy(cfg) {
+    if (cfg?.mode !== "periodic") return "none";
+    // before-delivery 是轮次守卫：当前句柄真的挂上了（不只是启动探测时成功过）才能按需挂 after-tools。
+    if (!nativeDeliveryWanted(cfg) || nativeDeliveryHandle === null) return "none";
+    // 授权三态：只有明确已授权才按需注册；未确认（null）保守不挂，但不冒充 denied。
+    if (postExecuteAvailable === true && nativePostExecAuthorized === true) return "on-demand";
+    return "none";
+  }
+
+  /** 原生定期审阅为什么不启用（供运行时阶段原因与设置页说明）。
+   *  tools/post-execute 同时驱动同步按需注册与后台定期计数：它缺失/未授权/未确认时不能把同步不可用说成「退回后台」。 */
+  function nativeReviewBlockReason(cfg) {
+    if (cfg?.mode !== "periodic") return null;
+    if (postExecuteAvailable !== true) return "post-execute-unavailable";
+    if (nativePostExecAuthorized === false) return "post-execute-not-authorized";
+    if (nativePostExecAuthorized !== true) return "post-execute-unconfirmed";
+    if (syncChannel === "native" && nativeDeliveryHandle === null) return "delivery-not-registered";
+    return null;
+  }
+
+  /** 配置变更后核对原生注册：交付前 reviewer 跟着开关，after-tools 的策略跟着模式/开关切。 */
+  async function syncNativeRegistrations(cfg) {
+    if (syncChannel !== "native") return;
+    await ensureNativeDeliveryRegistration(cfg);
+    const next = nativeAfterToolsStrategy(cfg);
+    const previous = nativeAfterToolsMode;
+    if (next === previous) return;
+    nativeAfterToolsMode = next;
+    for (const record of control.records()) {
+      const st = state.for(record.key);
+      st.nativeReviewDue = false;
+      st.nativeReviewDueAt = 0;
+    }
+    if (next === "none") await disarmNativeAfterToolsReviewer();
+    // on-demand：不预先注册，等 tools/post-execute 数到阈值再挂。
+  }
+
   // 宿主组合里没有会话钩子服务时（例如隔离校验），注册会拒绝。
   // 这时只失去定期审阅和换轮归零，按需咨询和斜杠命令照常工作。
   try {
     await sdk.hooks.onDecision("tools/post-execute", handlePostExecute);
+    postExecuteAvailable = true;
   } catch (error) {
     await log(`hana-advisor-mode: 定期审阅不可用（钩子注册失败）：${reasonOf(error)}`);
   }
@@ -3223,12 +3813,56 @@ export default defineApp(async (sdk) => {
   } catch (error) {
     await log(`hana-advisor-mode: 交付前审阅不可用（钩子注册失败）：${reasonOf(error)}`);
   }
+  // 同步审阅：先试宿主原生两个词（带注册选项）；任一项失败就回滚第一条，再试旧热补丁两个词。
+  // 全部失败时 syncChannel 保持 none，运行时退回后台审阅。
   try {
-    await sdk.hooks.onDecision("agent/pre-request", handlePreRequest);
-    await sdk.hooks.onDecision("agent/before-delivery", handleBeforeDelivery);
-    syncHooksReady = true;
-  } catch (error) {
-    await log(`hana-advisor-mode: 同步审阅钩子不可用（注册失败），同步审阅退回后台方式：${reasonOf(error)}`);
+    const first = await sdk.hooks.onDecision(NATIVE_REVIEW_WORDS.review, handleNativeAfterTools, nativeSyncOptions);
+    let delivery = null;
+    try {
+      delivery = await sdk.hooks.onDecision(NATIVE_REVIEW_WORDS.delivery, handleNativeBeforeDelivery, nativeSyncOptions);
+    } catch (error) {
+      await disposeHookRegistration(first);
+      throw error;
+    }
+    syncChannel = "native";
+    syncOptions = nativeSyncOptions;
+    // 探测完两个原生词可用后，after-tools 不预注册：只留 before-delivery 句柄，after-tools 由策略在阈值处按需挂。
+    await disposeHookRegistration(first);
+    nativeAfterToolsHandle = null;
+    nativeDeliveryHandle = delivery;
+    // 启动时探测 tools/post-execute 授权：已授权才能用 post-execute 计数驱动按需注册。
+    // 保留三态：读到 always → true；读到 denied/not_asked → false；读不到 / 缺行 / 探测失败 → null（未确认）。
+    try {
+      const read = await readCapabilityRows();
+      nativePostExecAuthorized = probeRow(read.rows, "app/hooks.tools-post-execute", read.reason).authorized;
+    } catch {
+      nativePostExecAuthorized = null;
+    }
+    nativeAfterToolsMode = "none";
+    // 按当前配置对一次：交付前开则留 before-delivery；after-tools 只在能静默按需注册时启用。
+    try {
+      await syncNativeRegistrations(await config.read({ fresh: true }));
+    } catch {
+      // 初始配置读不到时保持现状，后续对账会纠正。
+    }
+  } catch (nativeError) {
+    let legacyReady = false;
+    try {
+      const first = await sdk.hooks.onDecision(LEGACY_REVIEW_WORDS.review, handlePreRequest);
+      try {
+        await sdk.hooks.onDecision(LEGACY_REVIEW_WORDS.delivery, handleBeforeDelivery);
+        legacyReady = true;
+      } catch (error) {
+        await disposeHookRegistration(first);
+        throw error;
+      }
+    } catch (error) {
+      await log(`hana-advisor-mode: 同步审阅钩子不可用（注册失败），同步审阅退回后台方式：${reasonOf(nativeError)} / ${reasonOf(error)}`);
+    }
+    if (legacyReady) {
+      syncChannel = "legacy";
+      await note(`hana-advisor-mode: 宿主不支持原生审阅词或注册失败（${reasonOf(nativeError)}），改用旧同步通道（需要热补丁）`);
+    }
   }
 
   // ── 斜杠命令 ─────────────────────────────────────────────────────
@@ -3265,7 +3899,7 @@ export default defineApp(async (sdk) => {
         // 命令只给一眼能看完的摘要；完整统计、费用与最近调用看卡片中心「顾问成本看板」或 /advisor_cost。
         // 斜杠命令输出在某些界面会把换行折成空格，所以摘要不依赖多行：一整段用分隔符隔开。
         const modeShort = cfg.mode === "ondemand" ? "按需咨询" : cfg.mode === "periodic" ? "定期审阅" : "关闭";
-        const syncShort = !cfg.syncReview
+        const syncShort = cfg.mode !== "periodic"
           ? "关"
           : runtime.syncStatus === "active"
             ? "开"
