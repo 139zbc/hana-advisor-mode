@@ -49,7 +49,10 @@ import {
 import { createStatsStore } from "./lib/stats-store.js";
 import { escapeQuotedText } from "./lib/quote-escape.js";
 import { safeSlice } from "./lib/text.js";
-import { createLifecycle, outcomeReasonText } from "./lib/lifecycle.js";
+import { createLifecycle, createWaitControl, outcomeReasonText } from "./lib/lifecycle.js";
+import { createToolReconciler } from "./lib/tool-reconciler.js";
+import { createCoalescedWriter } from "./lib/coalesced-writer.js";
+import { createUiStatus } from "./lib/ui-status.js";
 
 import { createSessionControl, pathKeyOf } from "./lib/session-control.js";
 
@@ -62,10 +65,6 @@ const ADVICE_LATEST_KEY = "advice:latest";
 const ADVICE_ITEM_PREFIX = "advice:item:";
 const ADVICE_INDEX_KEY = "advice:index";
 const ADVICE_KEEP = 20;
-/** 等待顾问时显示在输入栏的状态 id。 */
-const WAITING_STATUS_ID = "advisor-review";
-/** 等待期间多久查一次会话是否来了用户插话。 */
-const WAITING_POLL_MS = 1000;
 /** 交付前审阅在同一次执行内最多修订几轮（旧同步通道与热补丁宿主计数器上限一致）。 */
 const EARLY_DELIVERY_MAX_ROUNDS = 3;
 /** 宿主原生审阅通道的两个词与它们各自的读授权；写授权另算（append / revise）。 */
@@ -364,12 +363,8 @@ export default defineApp(async (sdk) => {
   const usage = createUsageTracker();
   /** 在途顾问请求：按会话键保存请求级 AbortController，换轮时取消旧请求（不绑定已返回钩子的生命周期 signal）。 */
   const activeRequests = new Map();
-  /** 输入栏状态队列与等待/开关状态归属：按会话归类，会话控制记录被淘汰时一并清理。 */
-  const uiQueues = new Map();
-  const waitingOwners = new Map();
-  const toggleOwners = new Map();
-  /** 每个会话控制记录上一次已刷新的代际；全局配置未变且代际未变时不重复刷新输入栏开关。 */
-  const toggleSynced = new WeakMap();
+  /** 输入栏状态队列（等待状态 / 开关状态）；在 log 与 validateConfig 定义后创建，见 createUiStatus 赋值处。 */
+  let uiStatus = null;
   const control = createSessionControl(sdk, config, (record) => {
     cancelSessionRequests(record.key, "cancelled");
     const st = state.for(record.key);
@@ -400,8 +395,7 @@ export default defineApp(async (sdk) => {
   }, (pathKey) => pathKey ? state.snapshot().find((row) => pathKeyOf(row.sessionKey) === pathKey)?.sessionKey : null, {
     maxSessions: 200,
     onEvict: (record) => {
-      waitingOwners.delete(record.id);
-      toggleOwners.delete(record.id);
+      uiStatus?.clearOwners(record.id);
     },
   });
   const validateConfig = (cfg) => control.validate(cfg);
@@ -907,6 +901,10 @@ export default defineApp(async (sdk) => {
   /** 调试级：仅在 cfg.debug 时输出，不再以 WARN 冒充调试信息。 */
   const logDebug = (message) => writeLog("debug", message);
 
+  // 输入栏状态队列依赖 log / validateConfig，在此创建；后续代码与钩子都通过这些别名使用。
+  uiStatus = createUiStatus({ sdk, control, validateConfig, log, reasonOf });
+  const { queueStatus, clearSessionWaiting, setInputStatus, refreshToggle, beginWaitingStatus } = uiStatus;
+
   /** 保存一次结构化审阅结果（含失败/取消/策略跳过），供统计、成本快照与状态展示。 */
   function structuredResult(st, kind, data, expectedTurn = st?.turn, { persist = true } = {}) {
     if (st && st.turn !== expectedTurn) return null;
@@ -977,7 +975,11 @@ export default defineApp(async (sdk) => {
   async function readConfirmedConfig(phase, session, ticket = control.ticket()) {
     const cfg = await control.read(session, ticket);
     if (cfg && validateConfig(cfg)) return cfg;
-    await log(`hana-advisor-mode: ${phase} 暂停：设置或会话身份未确认`);
+    // 把会话控制层记录的真实失败原因带进日志（限近期），便于区分权限拒绝与 IPC 故障。
+    const lastError = typeof control.lastError === "function" ? control.lastError() : null;
+    const fresh = lastError && typeof lastError.reason === "string" && lastError.reason && Date.now() - lastError.at < 5000;
+    const detail = fresh ? `（最近失败：${lastError.op}：${lastError.reason}）` : "";
+    await log(`hana-advisor-mode: ${phase} 暂停：设置或会话身份未确认${detail}`);
     return null;
   }
 
@@ -1078,9 +1080,7 @@ export default defineApp(async (sdk) => {
         const cfg = await readConfirmedConfig("advisor", args?.context, ticket);
         if (!cfg) return textResult(`顾问暂不可用：读取设置或会话身份失败，当前状态未确认。${KEEP_GOING}`);
         // 入口按最新设置对账：宿主可能还握着切模式前的旧工具句柄，先同步 wanted 与可见性。
-        setToolWanted(cfg);
-        void syncAdvisorTool();
-        void syncProbeTool();
+        applyToolWanted(cfg);
         if (!validateConfig(cfg)) {
           return textResult(`顾问暂不可用：读取设置失败，当前状态未确认。${KEEP_GOING}`);
         }
@@ -1100,7 +1100,7 @@ export default defineApp(async (sdk) => {
         const turn = st.turn;
         // 工具执行上下文没有宿主 signal（bundled SDK 的 HanaPluginToolExecuteContextV2 无 signal 字段）：
         // 按需咨询拿不到宿主 Stop 信号；复用等待控制（不接宿主 signal），以总时限、插话轮询与会话取消中止整个请求。
-        const wait = createWaitControl(null, { sessionId, sessionPath });
+        const wait = createWaitControl({ sdk, invocation: null, sessionRef: { sessionId, sessionPath } });
         const lifecycle = createLifecycle({ deadlineMs: cfg.timeoutMs, signals: [wait.signal] });
         const untrack = trackRequest(sessionKey, lifecycle.controller);
         const stopPoll = () => wait.dispose();
@@ -1507,86 +1507,44 @@ export default defineApp(async (sdk) => {
           confirmConfig: (session, ticket) => readConfirmedConfig("advisor_image_probe", session, ticket),
           turnOf: (cfg) => state.peek(keyFor(cfg))?.turn ?? 0,
           onConfigConfirmed: (cfg) => {
-            setToolWanted(cfg);
-            void syncAdvisorTool();
-            void syncProbeTool();
+            applyToolWanted(cfg);
           },
         });
       },
     };
   }
 
-  let toolVisible = false;
-  let toolWanted = false;
-  let toolReceipt = null;
-  let toolSyncing = false;
   /** advisor_image_probe 只有宿主提供正式 resources.stat/read 时才注册；单独对账，注册失败不影响 advisor。 */
   const probeSupported = typeof sdk.resources?.stat === "function" && typeof sdk.resources?.read === "function";
-  let probeVisible = false;
-  let probeWanted = false;
-  let probeReceipt = null;
-  let probeSyncing = false;
-
-  /** 把工具注册状态对到 toolWanted；并发调用只跑一份，后到的靠已运行的那份循环收敛。 */
-  async function syncAdvisorTool() {
-    if (toolSyncing) return;
-    toolSyncing = true;
-    try {
-      while (toolWanted !== toolVisible) {
-        const desired = toolWanted;
-        if (desired) {
-          const receipt = await sdk.tools.register(advisorToolSpec());
-          toolReceipt = receipt;
-          toolVisible = true;
-        } else {
-          const receipt = toolReceipt;
-          if (receipt && typeof receipt.disposeAsync === "function") await receipt.disposeAsync();
-          toolReceipt = null;
-          toolVisible = false;
-        }
-        await note(
-          desired
-            ? "hana-advisor-mode: 按需咨询模式，advisor 工具对主模型可见"
-            : "hana-advisor-mode: 非按需咨询模式，advisor 工具已对主模型隐藏",
-        );
-      }
-    } catch (error) {
-      // 注册或注销失败时保持当前状态，下一次对账再试。
-      await log(`hana-advisor-mode: 切换 advisor 工具可见性失败：${reasonOf(error)}`);
-    } finally {
-      toolSyncing = false;
-    }
-  }
-
-  async function syncProbeTool() {
-    if (!probeSupported || probeSyncing) return;
-    probeSyncing = true;
-    try {
-      while (probeWanted !== probeVisible) {
-        const desired = probeWanted;
-        if (desired) {
-          const receipt = await sdk.tools.register(imageProbeToolSpec());
-          probeReceipt = receipt;
-          probeVisible = true;
-        } else {
-          const receipt = probeReceipt;
-          if (receipt && typeof receipt.disposeAsync === "function") await receipt.disposeAsync();
-          else if (receipt && typeof receipt.dispose === "function") await receipt.dispose();
-          probeReceipt = null;
-          probeVisible = false;
-        }
-      }
-    } catch (error) {
-      // 诊断工具注册或注销失败不改变 advisor 的现有状态，下一次对账再重试。
-      await log(`hana-advisor-mode: 切换 advisor_image_probe 工具可见性失败：${reasonOf(error)}`);
-    } finally {
-      probeSyncing = false;
-    }
-  }
-
+  /** advisor 工具与诊断工具各自一个对账器（lib/tool-reconciler.js）：把注册状态对到 wanted。 */
+  const advisorTool = createToolReconciler({
+    sdk,
+    spec: advisorToolSpec,
+    onChange: (desired) => note(
+      desired
+        ? "hana-advisor-mode: 按需咨询模式，advisor 工具对主模型可见"
+        : "hana-advisor-mode: 非按需咨询模式，advisor 工具已对主模型隐藏",
+    ),
+    onError: (error) => log(`hana-advisor-mode: 切换 advisor 工具可见性失败：${reasonOf(error)}`),
+  });
+  const probeTool = createToolReconciler({
+    sdk,
+    spec: imageProbeToolSpec,
+    supported: probeSupported,
+    onError: (error) => log(`hana-advisor-mode: 切换 advisor_image_probe 工具可见性失败：${reasonOf(error)}`),
+  });
+  const syncAdvisorTool = () => advisorTool.sync();
+  const syncProbeTool = () => probeTool.sync();
   function setToolWanted(cfg) {
-    toolWanted = (cfg?.globalMode ?? cfg?.mode) === "ondemand";
-    probeWanted = toolWanted && probeSupported;
+    const ondemand = (cfg?.globalMode ?? cfg?.mode) === "ondemand";
+    advisorTool.setWanted(ondemand);
+    probeTool.setWanted(ondemand && probeSupported);
+  }
+  /** 按配置对齐工具可见性并异步对账（配置变化后各钩子/接口共用的入口）。 */
+  function applyToolWanted(cfg) {
+    setToolWanted(cfg);
+    void syncAdvisorTool();
+    void syncProbeTool();
   }
 
   /** 重读设置（跳过缓存）后对一次工具可见性；返回已确认的配置（未确认时为 null）。 */
@@ -1607,7 +1565,7 @@ export default defineApp(async (sdk) => {
 
   // 启动时先对一次（此时应用设置表可能还没登记，读到默认值按需咨询；之后定时对账与钩子会纠正）。
   await reconcileAdvisorTool();
-  await note(`hana-advisor-mode: advisor 工具${toolVisible ? "对主模型可见" : "对主模型隐藏"}`);
+  await note(`hana-advisor-mode: advisor 工具${advisorTool.visible() ? "对主模型可见" : "对主模型隐藏"}`);
 
   // ── 自定义设置页的后端（sdk.routes）：读/写本 App 的设置块 ─────────────
   // 设置页页面（ui/settings.html）用 hana.api.fetch 调这两个接口；改一个字段就立即存活并刷新缓存。
@@ -1711,7 +1669,7 @@ export default defineApp(async (sdk) => {
       models,
       modelsError,
       thinkingLevels: THINKING_LEVELS,
-      toolVisible,
+      toolVisible: advisorTool.visible(),
     };
   }
 
@@ -1820,9 +1778,11 @@ export default defineApp(async (sdk) => {
   let ledgerState = { status: "idle", error: null, fetchedAt: 0, sessions: {}, limit: LEDGER_LIMIT };
   let ledgerRefreshing = false;
   let ledgerTransientFailures = 0;
-  let snapshotFailing = false;
-  let snapshotWriting = null;
-  let snapshotDirty = false;
+  /** 看板快照串行合并写入（lib/coalesced-writer.js）：短时间多次触发只写最新一份，不会乱序覆盖。 */
+  const snapshotWriter = createCoalescedWriter({
+    write: () => sdk.storage.global.set(COST_SNAPSHOT_KEY, buildCostSnapshot({ usage: usage.snapshot(), rows: state.snapshot(), ledger: ledgerState })),
+    onError: (error) => log(`hana-advisor-mode: 写入成本快照失败：${reasonOf(error)}`),
+  });
 
   /** 记录全局尝试结局并刷新看板。会话预算已在模型流返回时结算一次。 */
   function recordAdvisorCall(kind, result, outcome = "advice", { persist = true } = {}) {
@@ -1846,28 +1806,7 @@ export default defineApp(async (sdk) => {
    * 不会因乱序完成让旧快照覆盖新结果；同步审阅失败时宿主不把 reason 送给主模型，状态/成本页靠这里可靠可见。
    */
   function publishCostSnapshot() {
-    snapshotDirty = true;
-    if (snapshotWriting) return snapshotWriting;
-    const task = (async () => {
-      while (snapshotDirty) {
-        snapshotDirty = false;
-        try {
-          const snapshot = buildCostSnapshot({ usage: usage.snapshot(), rows: state.snapshot(), ledger: ledgerState });
-          await sdk.storage.global.set(COST_SNAPSHOT_KEY, snapshot);
-          snapshotFailing = false;
-        } catch (error) {
-          if (!snapshotFailing) {
-            snapshotFailing = true;
-            await log(`hana-advisor-mode: 写入成本快照失败：${reasonOf(error)}`);
-          }
-        }
-      }
-    })().finally(() => {
-      snapshotWriting = null;
-      if (snapshotDirty) void publishCostSnapshot();
-    });
-    snapshotWriting = task;
-    return task;
+    return snapshotWriter.schedule();
   }
 
   function isUsagePermissionError(error) {
@@ -1988,7 +1927,7 @@ export default defineApp(async (sdk) => {
     const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
     // 统一生命周期：模型解析 + 读会话 + 顾问调用共用一个总时限；会话取消（新轮/关闭）可中止整个请求。
     // 后台定期审阅不接 callback 级 invocation.signal；复用等待控制（无宿主 signal）做插话轮询（pendingMessageCount）。
-    const wait = createWaitControl(null, invocation.session);
+    const wait = createWaitControl({ sdk, invocation: null, sessionRef: invocation.session });
     const lifecycle = createLifecycle({ deadlineMs: cfg.timeoutMs, signals: [wait.signal] });
     const untrack = trackRequest(sessionKey, lifecycle.controller);
     const stopPoll = () => wait.dispose();
@@ -2263,9 +2202,7 @@ export default defineApp(async (sdk) => {
     const cfg = await readConfirmedConfig("tools/post-execute", invocation?.session);
     if (!cfg) return undefined;
     // 顺手对一次工具可见性（设置变更不推送，钩子是最早能感知的时机）。
-    setToolWanted(cfg);
-    void syncAdvisorTool();
-    void syncProbeTool();
+    applyToolWanted(cfg);
 
     // 本 App 自己的 advisor 调用（含 tool_call 桥接）不计工具执行次数，也不触发审阅。
     if (isOwnToolInvocation(invocation)) {
@@ -2425,7 +2362,7 @@ export default defineApp(async (sdk) => {
     const turn = st.turn;
     // 统一请求生命周期：读会话、解析模型与顾问调用都在同一个总时限内；会话取消可中止整个请求。
     // 不接 callback 级 invocation.signal；复用等待控制（无宿主 signal）做插话轮询。
-    const wait = createWaitControl(null, session);
+    const wait = createWaitControl({ sdk, invocation: null, sessionRef: session });
     const lifecycle = createLifecycle({ deadlineMs: cfg.timeoutMs, signals: [wait.signal] });
     const untrack = sessionKey ? trackRequest(sessionKey, lifecycle.controller) : () => {};
     const stopPoll = () => wait.dispose();
@@ -2788,9 +2725,7 @@ export default defineApp(async (sdk) => {
 
     const cfg = await readConfirmedConfig("messages/post-assistant", invocation?.session);
     if (!cfg) return undefined;
-    setToolWanted(cfg);
-    void syncAdvisorTool();
-    void syncProbeTool();
+    applyToolWanted(cfg);
     // Early 同步审阅接管时（该阶段已注册且未被可靠判定为未授权），不再走后台交付审阅（避免与同步通道重复审）。
     if (cfg.mode === "periodic") {
       const runtime = await resolveReviewRuntime(cfg);
@@ -2854,78 +2789,6 @@ export default defineApp(async (sdk) => {
     return { ok: true, reason: null, bytes: fitted.bytes, entry: fitted.entry, truncated: fitted.truncated };
   }
 
-  /** 输入栏等待状态：等顾问时显示文案，结束时隐藏；任何失败都静默跳过，不影响审阅。 */
-  // 宿主只认清单 contributes.ui.inputStatus 里声明过的 id，且 sessionId 必须是会话清单的 sess_ id；
-  // 钩子给的 session.sessionId 是 Pi 的会话 UUID，拿它去 set 会被拒（Input status target session is unavailable），
-  // 所以按 sessionPath 问 session:context 要清单里的 sessionId 并缓存。
-  function queueStatus(sessionId, id, owner, owners, patch) {
-    const key = sessionId + ":" + id;
-    const previous = uiQueues.get(key) || Promise.resolve();
-    const task = previous.catch(() => {}).then(async () => {
-      if (owners.get(sessionId) !== owner) return;
-      try { await sdk.inputStatus.set({ sessionId, id, ...patch }); }
-      catch (error) { await log(`hana-advisor-mode: 输入栏状态设置失败：${reasonOf(error)}`); }
-    });
-    uiQueues.set(key, task);
-    void task.finally(() => { if (uiQueues.get(key) === task) uiQueues.delete(key); });
-    return task;
-  }
-  function clearSessionWaiting(id) {
-    const old = waitingOwners.get(id);
-    old?.stop?.();
-    const owner = {};
-    waitingOwners.set(id, owner);
-    return queueStatus(id, WAITING_STATUS_ID, owner, waitingOwners, { visible: false });
-  }
-  async function setInputStatus(session, visible) {
-    const record = await control.resolve(session);
-    if (!record) return false;
-    if (!visible) await clearSessionWaiting(record.id);
-    return true;
-  }
-  async function refreshToggle(session, ticket = control.ticket(), globalCfg = null) {
-    const cfg = await control.read(session, ticket, globalCfg ? { globalCfg } : undefined);
-    if (!cfg) return null;
-    const id = cfg.control.record.id;
-    const owner = {};
-    toggleOwners.set(id, owner);
-    toggleSynced.set(cfg.control.record, cfg.control.generation);
-    const text = cfg.globalMode === "off" ? "顾问：关（全局关闭）" : cfg.sessionAdvisor === "off" ? "顾问：关（本会话）" : "顾问：开（跟随全局）";
-    await queueStatus(id, "advisor-toggle", owner, toggleOwners, { text, visible: true });
-    return cfg;
-  }
-  async function beginWaitingStatus(session, text, lifecycle, cfg) {
-    // The caller already resolved identity. Claim before the first await so late RPCs cannot own newer waits.
-    const record = cfg.control.record;
-    if (!record || lifecycle.aborted() || !validateConfig(cfg)) return null;
-    const id = record.id;
-    waitingOwners.get(id)?.stop?.();
-    const owner = {};
-    waitingOwners.set(id, owner);
-    const startedAt = Date.now();
-    let timer = null;
-    let stopped = false;
-    const update = () => queueStatus(id, WAITING_STATUS_ID, owner, waitingOwners, {
-      visible: true,
-      text: (text + " · " + Math.floor((Date.now() - startedAt) / 1000) + "秒 · " + (cfg.advisorModel || "顾问模型").slice(0, 40) + ((Date.now() - startedAt) >= 15000 ? " · 可插话继续" : "")).slice(0, 80),
-    });
-    const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      if (timer) clearInterval(timer);
-      lifecycle.signal.removeEventListener("abort", stop);
-      if (waitingOwners.get(id) === owner) void clearSessionWaiting(id);
-    };
-    owner.stop = () => { stopped = true; if (timer) clearInterval(timer); lifecycle.signal.removeEventListener("abort", stop); };
-    lifecycle.signal.addEventListener("abort", stop, { once: true });
-    const pending = update();
-    timer = setInterval(() => { if (!stopped) void update(); }, 1000);
-    timer.unref?.();
-    const step = await lifecycle.guard(pending);
-    if (step.aborted || step.error) stop();
-    return async () => { stop(); await (uiQueues.get(id + ":" + WAITING_STATUS_ID) || Promise.resolve()); };
-  }
-
   await sdk.tools.register({
     name: "advisorToggle",
     description: "输入栏：切换本会话顾问；模型调用被拒绝；子代理会话拒绝。",
@@ -2957,51 +2820,6 @@ export default defineApp(async (sdk) => {
       return textResult(next ? next.sessionAdvisor === "off" ? "本会话顾问已关闭。" : "本会话顾问已恢复跟随全局，仅后续步骤生效。" : "设置已保存，但状态尚未确认。");
     },
   });
-
-  /**
-   * 等待控制：宿主 signal（停止/停用/撤权）会中止等待；等待期间每秒查一次会话，
-   * 有排队消息（用户插话）就以 steered 中止等待，迟到的顾问结果不落盘。
-   */
-  function createWaitControl(invocation, sessionRef) {
-    const controller = new AbortController();
-    const hostSignal = invocation?.signal;
-    const onHostAbort = () => {
-      if (!controller.signal.aborted) controller.abort({ outcome: "cancelled" });
-    };
-    if (hostSignal) {
-      if (hostSignal.aborted) onHostAbort();
-      else hostSignal.addEventListener("abort", onHostAbort, { once: true });
-    }
-    let timer = null;
-    let polling = false;
-    if (sessionRef?.sessionId || sessionRef?.sessionPath) {
-      timer = setInterval(async () => {
-        if (controller.signal.aborted || polling) return;
-        polling = true;
-        try {
-          const status = await sdk.sessions.context({
-            ...(sessionRef.sessionPath ? { sessionPath: sessionRef.sessionPath } : { sessionId: sessionRef.sessionId }),
-            scope: "all",
-          });
-          const queued = typeof status?.pendingMessageCount === "number" && status.pendingMessageCount > 0;
-          if (queued && !controller.signal.aborted) controller.abort({ outcome: "steered" });
-        } catch {
-          // 查询失败按没有插话处理，继续等顾问。
-        } finally {
-          polling = false;
-        }
-      }, WAITING_POLL_MS);
-      timer.unref?.();
-    }
-    return {
-      controller,
-      signal: controller.signal,
-      dispose() {
-        if (timer) clearInterval(timer);
-        hostSignal?.removeEventListener?.("abort", onHostAbort);
-      },
-    };
-  }
 
   /** 同步审阅失败/取消的记账与日志（不抛异常）；同时保存结构化结果与送审结论（失败/取消一律不签发回执）。 */
   async function recordSyncFailure(st, kind, outcome, reason, startedAt, target = null, budget = null, expectedTurn = st.turn) {
@@ -3061,9 +2879,7 @@ export default defineApp(async (sdk) => {
     const cfg = await readConfirmedConfig(phase, invocation?.session, ticket);
     if (!cfg && ticket !== control.ticket()) return disabledResult();
     if (!cfg) return controlStale(cfg) ? disabledResult() : configChangedResult();
-    setToolWanted(cfg);
-    void syncAdvisorTool();
-    void syncProbeTool();
+    applyToolWanted(cfg);
     if (cfg.sessionAdvisor === "off") return disabled();
     if (cfg.mode !== "periodic") {
       if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} skipped reason=config mode=${cfg.mode}`);
@@ -3176,7 +2992,7 @@ export default defineApp(async (sdk) => {
     const effectiveTimeoutMs = hookBudget.remainingMs;
     const effectiveCfg = { ...cfg, timeoutMs: effectiveTimeoutMs };
     const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
-    const wait = createWaitControl(invocation, sessionRef);
+    const wait = createWaitControl({ sdk, invocation, sessionRef });
     const untrack = trackRequest(key, wait.controller);
     // 统一生命周期：宿主 signal / 插话轮询（wait.signal）、设置关闭取消与总时限共同约束解析、读会话与调用。
     const lifecycle = createLifecycle({ deadlineMs: effectiveTimeoutMs, signals: [wait.signal] });
@@ -3403,9 +3219,7 @@ export default defineApp(async (sdk) => {
     const cfg = await readConfirmedConfig(phase, invocation?.session, ticket);
     if (!cfg && ticket !== control.ticket()) return disabledResult();
     if (!cfg) return controlStale(cfg) ? disabledResult() : configChangedResult();
-    setToolWanted(cfg);
-    void syncAdvisorTool();
-    void syncProbeTool();
+    applyToolWanted(cfg);
     if (cfg.sessionAdvisor === "off") return disabled();
     if (cfg.mode !== "periodic") return undefined;
 
@@ -3494,7 +3308,7 @@ export default defineApp(async (sdk) => {
     const effectiveCfg = { ...cfg, timeoutMs: effectiveTimeoutMs };
     const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
     // 先建等待控制与统一生命周期，再读会话：宿主停止/插话、设置关闭与总时限都覆盖读会话、模型解析与调用。
-    const wait = createWaitControl(invocation, sessionRef);
+    const wait = createWaitControl({ sdk, invocation, sessionRef });
     const untrack = trackRequest(key, wait.controller);
     const lifecycle = createLifecycle({ deadlineMs: effectiveTimeoutMs, signals: [wait.signal] });
     let clearWaiting = null;
@@ -4226,7 +4040,7 @@ export default defineApp(async (sdk) => {
         lastToggleGlobalCfg = cfg;
         const ticket = control.ticket();
         for (const record of control.records()) {
-          if (!globalChanged && toggleSynced.get(record) === record.generation) continue;
+          if (!globalChanged && uiStatus.toggleSynced.get(record) === record.generation) continue;
           void refreshToggle({ sessionId: record.id, sessionPath: record.sessionPath }, ticket, cfg);
         }
       } catch (error) {
