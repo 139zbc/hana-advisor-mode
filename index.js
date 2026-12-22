@@ -119,9 +119,12 @@ const TOOL_DESCRIPTION = [
   "4) 认为任务完成、准备交付前（若产物是网页或图表，先看最新渲染截图再问）。",
   "不要用它做搜索、读文件或执行操作。",
   "定期审阅模式不提供本工具：自动巡检在后台执行，或在同步阶段可用时等待顾问后继续下一步；定期模式还包含交付前审阅。收到 [顾问建议｜自动巡检] 时直接处理，不要重复咨询。关闭模式不调用顾问；切换模式后遗留的工具句柄也不会执行咨询。",
+  "子代理与 workflow 子会话不使用顾问模式：宿主工具目录全宿主共享，无法按会话注销本工具，但子代理调用会在执行入口被拒绝，不读取设置、不记录统计、不请求模型。",
 ].join("\n");
 
 const KEEP_GOING = "继续按你的判断推进。";
+/** 子代理（subagent-sessions / workflow-sessions）调用本 App 工具时的统一拒绝文案，不泄露内部细节。 */
+const SUBAGENT_REJECT_TEXT = "子代理会话不使用顾问模式，本次调用已拒绝：未读取设置、未记录统计、未请求模型。";
 
 function textResult(text, details) {
   return { content: [{ type: "text", text }], ...(details ? { details } : {}) };
@@ -1045,6 +1048,17 @@ export default defineApp(async (sdk) => {
     }
   }
 
+  /**
+   * 子代理（agent 工具子对话、workflow 子会话）不使用顾问模式。宿主工具目录全宿主共享，App 进程无法按会话
+   * 注销目录项，所以 advisor / advisor_image_probe / advisorToggle 的执行入口统一 fail-closed：只看会话路径，
+   * 命中即返回统一安全文案，不读配置、不建状态、不读资源、不发模型。
+   */
+  function rejectSubagentCall(sessionPath, toolName) {
+    if (!isSubagentSession(sessionPath)) return null;
+    void log(`hana-advisor-mode debug: tool=${toolName} skipped reason=subagent`);
+    return SUBAGENT_REJECT_TEXT;
+  }
+
   // 统计持久化：启动时从存储恢复，状态变了之后调一次 store.save()，写回在后台做。
   const store = createStatsStore({ storage: sdk.storage.global, state, usage, log });
   const restored = await store.load();
@@ -1095,7 +1109,11 @@ export default defineApp(async (sdk) => {
       sessionPermission: { readOnly: true },
       execute: async (args) => {
         const startedAt = Date.now();
-        if (!args?.context?.sessionId && !args?.context?.sessionPath) return textResult(`顾问暂不可用：无法定位会话。${KEEP_GOING}`);
+        const context = args?.context;
+        if (!context?.sessionId && !context?.sessionPath) return textResult(`顾问暂不可用：无法定位会话。${KEEP_GOING}`);
+        // 子代理会话尽早拒绝：无路径的主会话保持兼容，路径明确命中 subagent/workflow 就不读配置、不建状态、不发模型。
+        const subagentReject = rejectSubagentCall(context?.sessionPath, "advisor");
+        if (subagentReject) return textResult(`${subagentReject}${KEEP_GOING}`);
         const ticket = control.ticket();
         const cfg = await readConfirmedConfig("advisor", args?.context, ticket);
         if (!cfg) return textResult(`顾问暂不可用：读取设置或会话身份失败，当前状态未确认。${KEEP_GOING}`);
@@ -1489,19 +1507,28 @@ export default defineApp(async (sdk) => {
         additionalProperties: false,
       },
       sessionPermission: { readOnly: true },
-      execute: async (args) => runImageProbe({
-        sdk,
-        args,
-        control,
-        validateConfig,
-        confirmConfig: (session, ticket) => readConfirmedConfig("advisor_image_probe", session, ticket),
-        turnOf: (cfg) => state.for(keyFor(cfg)).turn,
-        onConfigConfirmed: (cfg) => {
-          setToolWanted(cfg);
-          void syncAdvisorTool();
-          void syncProbeTool();
-        },
-      }),
+      execute: async (args) => {
+        // 子代理会话同样拒绝：不校验参数、不确认配置、不读资源。
+        if (rejectSubagentCall(args?.context?.sessionPath, IMAGE_PROBE_TOOL_NAME)) {
+          return {
+            content: [{ type: "text", text: `图片读取诊断：未通过（subagent-session）。${SUBAGENT_REJECT_TEXT}` }],
+            details: { success: false, status: "rejected", readable: false, hashMatched: false, reason: "subagent-session" },
+          };
+        }
+        return runImageProbe({
+          sdk,
+          args,
+          control,
+          validateConfig,
+          confirmConfig: (session, ticket) => readConfirmedConfig("advisor_image_probe", session, ticket),
+          turnOf: (cfg) => state.for(keyFor(cfg)).turn,
+          onConfigConfirmed: (cfg) => {
+            setToolWanted(cfg);
+            void syncAdvisorTool();
+            void syncProbeTool();
+          },
+        });
+      },
     };
   }
 
@@ -2226,6 +2253,9 @@ export default defineApp(async (sdk) => {
   // ── 定期审阅：后台发起，下一次工具结果顺手追加（随工具结果落盘） ──
   async function handlePostExecute(invocation) {
     const toolName = typeof invocation?.toolName === "string" && invocation.toolName ? invocation.toolName : "?";
+    const sessionPath = invocation?.session?.sessionPath || null;
+    // 子代理会话在最早入口跳过，避免读取配置、同步工具可见性、计数或触发定期审阅。
+    if (isSubagentSession(sessionPath)) return undefined;
     const cfg = await readConfirmedConfig("tools/post-execute", invocation?.session);
     if (!cfg) return undefined;
     // 顺手对一次工具可见性（设置变更不推送，钩子是最早能感知的时机）。
@@ -2240,7 +2270,6 @@ export default defineApp(async (sdk) => {
     }
 
     const sessionId = invocation?.session?.sessionId || null;
-    const sessionPath = invocation?.session?.sessionPath || null;
     if (!sessionId && !sessionPath) return undefined;
 
     const shape = contentShape(invocation?.content);
@@ -2263,12 +2292,6 @@ export default defineApp(async (sdk) => {
     }
     if (cfg.mode !== "periodic") {
       if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} skipped=mode-${cfg.mode} count=unchanged`);
-      return undefined;
-    }
-
-    // 子代理会话不参与：不计数、不建状态，也就不会有建议被追加进去。
-    if (isSubagentSession(sessionPath)) {
-      if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} subagent=true skipped`);
       return undefined;
     }
 
@@ -2905,10 +2928,12 @@ export default defineApp(async (sdk) => {
 
   await sdk.tools.register({
     name: "advisorToggle",
-    description: "输入栏：切换本会话顾问；模型调用被拒绝。",
+    description: "输入栏：切换本会话顾问；模型调用被拒绝；子代理会话拒绝。",
     parameters: { type: "object", properties: {} },
     execute: async (args) => {
       const context = args?.context;
+      // 子代理会话拒绝，不读也不写 per-session 设置。
+      if (rejectSubagentCall(context?.sessionPath, "advisorToggle")) return textResult(`${SUBAGENT_REJECT_TEXT}未更改设置。`);
       if (!context || Object.hasOwn(context, "callToken") || context.messageId !== null || context.messageText !== null ||
           ["agentId", "document", "selectionText"].some((key) => Object.hasOwn(context, key)) ||
           typeof context.sessionId !== "string" || !context.sessionId.startsWith("sess_") || !context.sessionPath) {

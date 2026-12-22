@@ -16,6 +16,8 @@
 
 升级影响：旧 periodic 即使保存了两个开关为 false，也会自动尝试同步审阅并启用最终审阅，可能增加等待和顾问用量；旧 ondemand 即使保存了 deliveryReview=true，也不再自动审最终答复。按需 advisor 的完成时主动咨询仍保留。需要停用时选择 off 或关闭本会话顾问。
 
+**子代理不使用顾问（0.12.0-early.22 起）：**`subagent-sessions/` 与 `workflow-sessions/` 下的子代理会话不参与顾问模式。宿主工具目录全宿主共享，App 进程无法按会话注销目录项，因此 `advisor`、`advisor_image_probe`、`advisorToggle` 的执行入口统一 fail-closed：会话路径命中这两段就返回拒绝文案，不读配置、不建状态、不读资源、不发模型，也不改 per-session 设置；定期审阅的 post-execute、before-start、post-assistant、legacy pre-request 与 before-delivery 钩子同样跳过子代理。这只是执行入口的拒绝，不等于工具从子代理看到的全局目录中消失。缺路径或主会话路径的调用保持原有行为。
+
 **交付边界限制：**自动最终审阅有次数与超时限制；失败后主模型可以继续，未完成审阅不等于通过。主模型的流式正文可能在审阅前已经显示，App 不承诺“用户只能看到已审终稿”。
 
 ## 审阅通道与权限
