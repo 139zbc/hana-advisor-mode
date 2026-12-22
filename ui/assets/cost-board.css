@@ -1,20 +1,19 @@
+/* 颜色跟随宿主主题的 CSS 变量（--bg / --bg-card / --text / --text-muted / --border / --accent / --accent-light / --danger），
+ * 由 cost-board.js 主动拉取主题样式表（followHostTheme）；读不到主题时退回暖纸色默认值。
+ * 不要再在 :root 里定义 --bg / --text / --border / --accent，以免遮蔽宿主主题变量。 */
 :root {
-  --bg: #f7f3eb;
-  --panel: rgba(59, 52, 43, 0.04);
-  --text: #3b342b;
-  --muted: #8a8174;
-  --border: rgba(59, 52, 43, 0.12);
-  --accent: #6f7d5c;
-  --accent-soft: rgba(111, 125, 92, 0.18);
-  --warn: #b06a3c;
+  --panel: var(--bg-card, rgba(59, 52, 43, 0.04));
+  --muted: var(--text-muted, #8a8174);
+  --accent-soft: var(--accent-light, rgba(111, 125, 92, 0.18));
+  --warn: var(--danger, #b06a3c);
 }
 
 html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--bg);
-  color: var(--text);
+  background: var(--bg, #f7f3eb);
+  color: var(--text, #3b342b);
   font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
   line-height: 1.55;
@@ -74,18 +73,18 @@ h2 {
   font-size: 12px;
   padding: 2px 12px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border, rgba(59, 52, 43, 0.12));
   background: transparent;
   color: var(--muted);
   cursor: pointer;
 }
 .ghost:hover {
-  color: var(--text);
+  color: var(--text, #3b342b);
   border-color: var(--muted);
 }
 .ghost:focus-visible,
 a:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent, #6f7d5c);
   outline-offset: 1px;
 }
 
@@ -107,7 +106,7 @@ a:focus-visible {
   flex-direction: column;
   gap: 2px;
   padding: 12px 14px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border, rgba(59, 52, 43, 0.12));
   border-radius: 10px;
   background: var(--panel);
   min-width: 0;
@@ -151,7 +150,7 @@ a:focus-visible {
 
 .kind {
   padding: 10px 12px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border, rgba(59, 52, 43, 0.12));
   border-radius: 10px;
   min-width: 0;
 }
@@ -182,13 +181,13 @@ a:focus-visible {
   height: 4px;
   margin-top: 6px;
   border-radius: 999px;
-  background: var(--border);
+  background: var(--border, rgba(59, 52, 43, 0.12));
   overflow: hidden;
 }
 .kind-bar > i {
   display: block;
   height: 100%;
-  background: var(--accent);
+  background: var(--accent, #6f7d5c);
 }
 
 .sessions {
@@ -199,7 +198,7 @@ a:focus-visible {
 
 .session {
   padding: 10px 12px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border, rgba(59, 52, 43, 0.12));
   border-radius: 10px;
   min-width: 0;
 }
@@ -242,7 +241,7 @@ a:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 .part.consult .part-value {
-  color: var(--accent);
+  color: var(--accent, #6f7d5c);
 }
 
 .share-bar {
@@ -251,17 +250,17 @@ a:focus-visible {
   border-radius: 999px;
   overflow: hidden;
   margin-top: 8px;
-  background: var(--border);
+  background: var(--border, rgba(59, 52, 43, 0.12));
 }
 .share-bar > i {
   display: block;
   height: 100%;
 }
 .share-bar .advisor {
-  background: var(--accent);
+  background: var(--accent, #6f7d5c);
 }
 .share-bar .main {
-  background: rgba(59, 52, 43, 0.33);
+  background: var(--text-muted, rgba(59, 52, 43, 0.33));
 }
 
 .session-unavailable {
@@ -283,7 +282,7 @@ a:focus-visible {
   grid-template-columns: 92px 84px minmax(0, 1fr) auto;
   gap: 10px;
   padding: 5px 2px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border, rgba(59, 52, 43, 0.12));
   font-size: 12px;
   align-items: baseline;
 }
@@ -319,7 +318,7 @@ a:focus-visible {
 .footnote {
   margin: 22px 0 0;
   padding-top: 10px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border, rgba(59, 52, 43, 0.12));
   font-size: 11px;
   line-height: 1.6;
   color: var(--muted);

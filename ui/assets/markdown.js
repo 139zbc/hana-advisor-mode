@@ -53,9 +53,10 @@ export function renderMarkdown(container, text) {
   while (i < lines.length) {
     const line = lines[i];
 
-    if (FENCE.test(line)) {
+    const fenceMatch = FENCE.exec(line);
+    if (fenceMatch) {
       flushParagraph();
-      const fence = FENCE.exec(line)[1];
+      const fence = fenceMatch[1];
       const codeLines = [];
       i += 1;
       while (i < lines.length && !lines[i].trim().startsWith(fence)) {
@@ -83,19 +84,20 @@ export function renderMarkdown(container, text) {
       continue;
     }
 
-    if (RULE.test(line)) {
+    if (RULE.exec(line)) {
       flushParagraph();
       container.append(document.createElement("hr"));
       i += 1;
       continue;
     }
 
-    if (UNORDERED.test(line)) {
+    let match = UNORDERED.exec(line);
+    if (match) {
       flushParagraph();
       const list = document.createElement("ul");
-      while (i < lines.length && UNORDERED.test(lines[i])) {
+      while (i < lines.length && (match = UNORDERED.exec(lines[i]))) {
         const li = document.createElement("li");
-        appendInline(li, UNORDERED.exec(lines[i])[1]);
+        appendInline(li, match[1]);
         list.append(li);
         i += 1;
       }
@@ -103,14 +105,15 @@ export function renderMarkdown(container, text) {
       continue;
     }
 
-    if (ORDERED.test(line)) {
+    match = ORDERED.exec(line);
+    if (match) {
       flushParagraph();
       const list = document.createElement("ol");
-      const startNumber = Number.parseInt(ORDERED.exec(line)[1], 10);
+      const startNumber = Number.parseInt(match[1], 10);
       if (Number.isFinite(startNumber) && startNumber > 0) list.start = startNumber;
-      while (i < lines.length && ORDERED.test(lines[i])) {
+      while (i < lines.length && (match = ORDERED.exec(lines[i]))) {
         const li = document.createElement("li");
-        appendInline(li, ORDERED.exec(lines[i])[2]);
+        appendInline(li, match[2]);
         list.append(li);
         i += 1;
       }
@@ -118,12 +121,13 @@ export function renderMarkdown(container, text) {
       continue;
     }
 
-    if (QUOTE.test(line)) {
+    match = QUOTE.exec(line);
+    if (match) {
       flushParagraph();
       const quote = document.createElement("blockquote");
-      while (i < lines.length && QUOTE.test(lines[i])) {
+      while (i < lines.length && (match = QUOTE.exec(lines[i]))) {
         const p = document.createElement("p");
-        appendInline(p, QUOTE.exec(lines[i])[1]);
+        appendInline(p, match[1]);
         quote.append(p);
         i += 1;
       }

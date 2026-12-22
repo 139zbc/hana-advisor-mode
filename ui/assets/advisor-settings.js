@@ -1,4 +1,5 @@
 import { hana } from "./sdk.js";
+import { followHostTheme } from "./host-theme.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -41,14 +42,6 @@ function syncAuthorizationLabel(runtime) {
   if (runtime?.syncAuthorized === false) return "未授权";
   const raw = typeof runtime?.syncAuthorization === "string" ? runtime.syncAuthorization : "";
   return raw && raw !== "unknown" ? `未确认（${raw}）` : "未确认";
-}
-
-/** 两个阶段都同步生效才算整体生效；没有分阶段状态时退回整体 syncStatus。 */
-function syncIsActive(runtime) {
-  if (runtime?.syncPhases && typeof runtime.syncPhases === "object") {
-    return runtime.syncPhases.review?.status === "active" && runtime.syncPhases.delivery?.status === "active";
-  }
-  return runtime?.syncStatus === "active" && runtime.syncHooksRegistered === true && runtime.syncAuthorized === true;
 }
 
 /** 阶段原因：已知 reason 代码用前端短映射；只有未知代码才退回 runtime 的 reasonText。 */
@@ -101,7 +94,7 @@ function syncRuntimeText(cfg, runtime) {
   return `${independent}${syncPhaseText("review", runtime)}；${syncPhaseText("delivery", runtime)}。`;
 }
 
-function modeReviewPathText(cfg, runtime) {
+function modeReviewPathText(cfg) {
   if (cfg.mode === "periodic") return "同步或后台路径按阶段判定。";
   return "";
 }
@@ -150,7 +143,7 @@ function updateModeHint(cfg, runtime = state?.runtime) {
     return;
   }
   const base = MODE_HINTS[cfg.mode] || "";
-  const path = modeReviewPathText(cfg, runtime);
+  const path = modeReviewPathText(cfg);
   $("mode-hint").textContent = [base, path].filter(Boolean).join(" ");
   const runtimeNode = $("runtime-status");
   if (runtimeNode) {
@@ -259,7 +252,7 @@ function createDropdown(host, onChange) {
 
   function openMenu() {
     if (open || host.classList.contains("disabled")) return;
-    closeAll(host);
+    closeAll(api);
     open = true;
     host.classList.add("open");
     button.setAttribute("aria-expanded", "true");
@@ -630,82 +623,9 @@ function bind() {
   $("debug").addEventListener("change", () => queueSave({ debug: $("debug").checked }));
 }
 
-const THEME_STYLE_ATTR = "data-hana-theme-style";
-let appliedThemeKey = "";
-/** 主题请求序号：快速切主题时，慢响应不能覆盖新主题。 */
-let themeSeq = 0;
-
-/** 从 hana.theme 快照里取当前主题名与样式表样式地址；auto 主题用 palettes[appearance]。 */
-function themeSource(snapshot) {
-  const scheme = snapshot?.appearance === "dark" ? "dark" : "light";
-  const palette = snapshot?.palettes && snapshot.palettes[scheme];
-  const cssUrl =
-    typeof snapshot?.cssUrl === "string" && snapshot.cssUrl
-      ? snapshot.cssUrl
-      : palette && typeof palette.cssUrl === "string"
-        ? palette.cssUrl
-        : "";
-  const theme =
-    typeof snapshot?.theme === "string" && snapshot.theme
-      ? snapshot.theme
-      : palette && typeof palette.theme === "string"
-        ? palette.theme
-        : "";
-  return { theme, cssUrl, appearance: snapshot?.appearance };
-}
-
-/**
- * 对齐当前 Hana 主题：给 <html> 设 data-theme（主题 CSS 的选择器是 [data-theme="…"]），
- * 再把主题样式表写进 <style data-hana-theme-style>，本页 CSS 里的 --bg / --text / --accent 等就跟着变。
- * 与宿主 SDK 的 followHostTheme 同一手法，但首次加载也主动拉一次（SDK 只在主题变更消息时拉）。
- */
-async function applyHostTheme(snapshot) {
-  const source = themeSource(snapshot || {});
-  const key = `${source.theme}|${source.cssUrl}|${source.appearance || ""}`;
-  if (key === appliedThemeKey) return;
-  appliedThemeKey = key;
-  const seq = ++themeSeq;
-  const root = document.documentElement;
-  if (source.theme) root.dataset.theme = source.theme;
-  if (source.appearance === "light" || source.appearance === "dark") root.dataset.appearance = source.appearance;
-  if (!source.cssUrl) return;
-  try {
-    const response = await fetch(source.cssUrl, { credentials: "same-origin" });
-    if (!response.ok) throw new Error(`theme stylesheet ${response.status}`);
-    const css = await response.text();
-    if (seq !== themeSeq) return;
-    let style = document.head.querySelector(`style[${THEME_STYLE_ATTR}]`);
-    if (!style) {
-      style = document.createElement("style");
-      style.setAttribute(THEME_STYLE_ATTR, "");
-      document.head.appendChild(style);
-    }
-    style.textContent = css;
-  } catch (error) {
-    if (seq === themeSeq) appliedThemeKey = "";
-    console.warn("[advisor-settings] 读取宿主主题样式失败，沿用默认配色", error);
-  }
-}
-
-/** 首次立即按当前主题上色；之后每次主题变更重新拉。 */
-function followHostTheme() {
-  try {
-    const start = (snapshot) => {
-      void applyHostTheme(snapshot);
-    };
-    if (typeof hana.theme?.subscribe === "function") {
-      hana.theme.subscribe(start); // subscribe 会立即回送一次当前快照
-    } else {
-      start(hana.theme?.getSnapshot?.() || {});
-    }
-  } catch {
-    // 主题读不到就用默认配色。
-  }
-}
-
 async function main() {
   hana.ready();
-  followHostTheme();
+  followHostTheme(hana);
   bind();
 
   try {

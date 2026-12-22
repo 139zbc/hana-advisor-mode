@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import { defineApp } from "./sdk/app-contract/server-client.js";
 import { askAdvisor, isAnsweredOutcome, isFailureOutcome } from "./lib/advisor.js";
-import { createConfigReader, effectiveHookTimeoutMs, isValidAdvisorProvider, NATIVE_REVIEW_CONTENT_MAX, NATIVE_REVIEW_MAX_REVISIONS, NATIVE_REVIEW_TIMEOUT_MAX_MS, normalizeReviewPolicy, reasonOf, resolveHookBudget, SESSION_TOKEN_BUDGET_MAX, THINKING_LEVELS, TIMEOUT_SEC_MAX, TIMEOUT_SEC_MIN, TURN_TOKEN_BUDGET_MAX } from "./lib/config.js";
+import { createConfigReader, isValidAdvisorProvider, NATIVE_REVIEW_CONTENT_MAX, NATIVE_REVIEW_MAX_REVISIONS, NATIVE_REVIEW_TIMEOUT_MAX_MS, normalizeReviewPolicy, reasonOf, resolveHookBudget, SETTING_RANGES, THINKING_LEVELS } from "./lib/config.js";
 import {
   analyzeDeliveryBranch,
   assistantTextOf,
   buildAdvisorPrompt,
   collectImages,
+  DELIVERY_CUSTOM_TYPE,
   deliveryObjectKey,
   dropResolvedImage,
   hashText,
@@ -16,6 +17,8 @@ import {
   partsOf,
   projectMessage,
   requestTarget,
+  TRUSTED_DELIVERY_CUSTOM_TYPE,
+  TRUSTED_PATROL_CUSTOM_TYPE,
   withFinalMessage,
 } from "./lib/context.js";
 import { acceptancePrompt, buildDeliveryText, buildPatrolText, deliveryPrompt, isSilent, patrolPrompt } from "./lib/prompts.js";
@@ -25,7 +28,6 @@ import {
   DECISION_STATUSES,
   buildDecision,
   canApprove,
-  coverageSummaryOf,
   decideDelivery,
   describeResultCompact,
   fitReviewEntry,
@@ -36,7 +38,6 @@ import {
   buildStructuredResult,
   buildUnreviewedNotice,
   decideReviewAttempt,
-  describeStructuredResult,
   describeTokenBudget,
   evaluateTokenBudget,
   fingerprintRequest,
@@ -47,6 +48,8 @@ import {
 } from "./lib/review-policy.js";
 import { createStatsStore } from "./lib/stats-store.js";
 import { escapeQuotedText } from "./lib/quote-escape.js";
+import { safeSlice } from "./lib/text.js";
+import { createLifecycle, outcomeReasonText } from "./lib/lifecycle.js";
 
 import { createSessionControl, pathKeyOf } from "./lib/session-control.js";
 
@@ -59,10 +62,6 @@ const ADVICE_LATEST_KEY = "advice:latest";
 const ADVICE_ITEM_PREFIX = "advice:item:";
 const ADVICE_INDEX_KEY = "advice:index";
 const ADVICE_KEEP = 20;
-const DELIVERY_CUSTOM_TYPE = "delivery-review";
-const PATROL_CUSTOM_TYPE = "patrol-review";
-const TRUSTED_DELIVERY_CUSTOM_TYPE = `app:${APP_ID}/${DELIVERY_CUSTOM_TYPE}`;
-const TRUSTED_PATROL_CUSTOM_TYPE = `app:${APP_ID}/${PATROL_CUSTOM_TYPE}`;
 /** 等待顾问时显示在输入栏的状态 id。 */
 const WAITING_STATUS_ID = "advisor-review";
 /** 等待期间多久查一次会话是否来了用户插话。 */
@@ -254,10 +253,8 @@ function clipNativeReviewContent(raw) {
   if (!text.trim()) return "";
   if (text.length <= NATIVE_REVIEW_CONTENT_MAX) return text;
   const marker = "\n[顾问建议过长，已按宿主 16384 码元上限截断]";
-  let cut = Math.max(0, NATIVE_REVIEW_CONTENT_MAX - marker.length);
-  const last = text.charCodeAt(cut - 1);
-  if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
-  return `${text.slice(0, cut)}${marker}`;
+  const cut = Math.max(0, NATIVE_REVIEW_CONTENT_MAX - marker.length);
+  return `${safeSlice(text, cut)}${marker}`;
 }
 
 /**
@@ -331,23 +328,7 @@ function escapeAdvisorBody(text) {
   return escapeQuotedText(raw);
 }
 
-/** 中止信号对应的结局：timed_out / steered / cancelled。 */
-function abortOutcomeOf(signal) {
-  const reason = signal?.reason;
-  if (reason && typeof reason === "object" && typeof reason.outcome === "string") {
-    if (reason.outcome === "timed_out" || reason.outcome === "steered" || reason.outcome === "cancelled") return reason.outcome;
-  }
-  if (reason === "steered") return "steered";
-  return "cancelled";
-}
-
-/** 生命周期中止时的可读原因（超时带总时限毫秒数，与 askAdvisor 同一文案口径）。 */
-function outcomeReasonText(outcome, deadlineMs) {
-  if (outcome === "timed_out") return `顾问超时（${deadlineMs} 毫秒）`;
-  if (outcome === "steered") return "顾问请求被用户新消息打断";
-  if (outcome === "cancelled") return "顾问请求被取消";
-  return "顾问调用失败";
-}
+/** 生命周期中止时的可读原因由 lib/lifecycle.js 的 outcomeReasonText 提供（与 askAdvisor 同一文案）。 */
 
 /**
  * 结算本次策略尝试：必须带回本次 decideReviewAttempt 返回的 claim。
@@ -376,70 +357,6 @@ function syncWaitAbortReason(outcome) {
   return "等待被取消";
 }
 
-/**
- * 统一请求生命周期：模型解析、读会话与顾问调用共用一个总时限与一组取消信号。
- * - 总时限到点 → abort reason {outcome:"timed_out"}；外部信号 → 沿用其 outcome（steered/cancelled）。
- * - guard() 等待一步；中止先到就返回 {aborted:true, outcome}，迟到结果被丢弃；未中止时返回 {value} 或 {error}。
- * - controller 可登记到 activeRequests，供新一轮开始 / 关闭模式时取消整个请求。
- * 按需咨询的工具执行上下文没有宿主 signal（bundled SDK 无此字段），只能靠总时限、轮次取消与提交前校验。
- */
-function createLifecycle({ deadlineMs, signals = [] } = {}) {
-  const controller = new AbortController();
-  const limit = typeof deadlineMs === "number" && Number.isFinite(deadlineMs) && deadlineMs > 0 ? Math.floor(deadlineMs) : 45000;
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    if (controller.signal.aborted) return;
-    timedOut = true;
-    controller.abort({ outcome: "timed_out" });
-  }, Math.max(1, limit));
-  timer.unref?.();
-  const links = [];
-  for (const signal of signals) {
-    if (!signal) continue;
-    const onAbort = () => {
-      if (controller.signal.aborted) return;
-      controller.abort(signal.reason ?? { outcome: "cancelled" });
-    };
-    if (signal.aborted) onAbort();
-    else {
-      signal.addEventListener("abort", onAbort, { once: true });
-      links.push([signal, onAbort]);
-    }
-  }
-  const outcome = () => (timedOut ? "timed_out" : abortOutcomeOf(controller.signal));
-  const aborted = () => controller.signal.aborted;
-  function guard(promise) {
-    if (controller.signal.aborted) {
-      void Promise.resolve(promise).catch(() => {});
-      return Promise.resolve({ aborted: true, outcome: outcome() });
-    }
-    return new Promise((resolve) => {
-      let done = false;
-      const finish = (value) => {
-        if (done) return;
-        done = true;
-        controller.signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      };
-      const onAbort = () => finish({ aborted: true, outcome: outcome() });
-      controller.signal.addEventListener("abort", onAbort, { once: true });
-      Promise.resolve(promise).then(
-        (value) => finish(controller.signal.aborted ? { aborted: true, outcome: outcome() } : { aborted: false, value }),
-        (error) => finish(controller.signal.aborted ? { aborted: true, outcome: outcome() } : { aborted: false, error }),
-      );
-    });
-  }
-  function clearDeadline() {
-    clearTimeout(timer);
-  }
-  function dispose() {
-    clearTimeout(timer);
-    for (const [signal, listener] of links) signal.removeEventListener("abort", listener);
-    links.length = 0;
-  }
-  return { controller, signal: controller.signal, guard, outcome, aborted, clearDeadline, dispose, deadlineMs: limit };
-}
-
 export default defineApp(async (sdk) => {
   const config = createConfigReader(sdk);
   const state = createSessionState();
@@ -459,7 +376,17 @@ export default defineApp(async (sdk) => {
     st.pendingAdvice = null;
     st.pendingNotice = null;
     for (const [key, entry] of Object.entries(st.policy?.entries || {})) {
-      if (entry.status === "pending") delete st.policy.entries[key];
+      if (entry.status !== "pending") continue;
+      // 与 settleReviewAttempt 的取消口径一致：退回本次尝试计数；首次尝试直接删条目，重试中的退回为 failed。
+      entry.attempts = Math.max(0, (entry.attempts || 1) - 1);
+      if (entry.attempts <= 0) delete st.policy.entries[key];
+      else {
+        entry.status = "failed";
+        entry.outcome = "cancelled";
+        entry.error = "config-or-session-changed";
+        entry.at = Date.now();
+        delete entry.claim;
+      }
     }
     st.reviewing = false;
     st.deliveryReviewing = false;
@@ -965,13 +892,20 @@ export default defineApp(async (sdk) => {
     return { images, seesImages, imagesCoverage, imageMode, systemPrompt, projection };
   }
 
-  async function log(message) {
+  /** 按级别写宿主日志；日志本身失败不影响主流程。 */
+  async function writeLog(level, message) {
     try {
-      await sdk.logger.warn(message);
+      const logger = sdk.logger;
+      const fn = logger && typeof logger[level] === "function" ? logger[level] : logger?.warn;
+      if (typeof fn === "function") await fn.call(logger, message);
     } catch {
       // 日志失败不影响主流程。
     }
   }
+  /** 警告级：失败、降级、配置异常。 */
+  const log = (message) => writeLog("warn", message);
+  /** 调试级：仅在 cfg.debug 时输出，不再以 WARN 冒充调试信息。 */
+  const logDebug = (message) => writeLog("debug", message);
 
   /** 保存一次结构化审阅结果（含失败/取消/策略跳过），供统计、成本快照与状态展示。 */
   function structuredResult(st, kind, data, expectedTurn = st?.turn, { persist = true } = {}) {
@@ -1074,7 +1008,7 @@ export default defineApp(async (sdk) => {
    */
   function rejectSubagentCall(sessionPath, toolName) {
     if (!isSubagentSession(sessionPath)) return null;
-    void log(`hana-advisor-mode debug: tool=${toolName} skipped reason=subagent`);
+    void logDebug(`hana-advisor-mode debug: tool=${toolName} skipped reason=subagent`);
     return SUBAGENT_REJECT_TEXT;
   }
 
@@ -1475,7 +1409,7 @@ export default defineApp(async (sdk) => {
             error: null,
             budget,
           }, turn);
-          const budgetLine = budget.status === "warning" || budget.status === "unknown" ? `\n\n[${describeTokenBudget(budget)}]` : "";
+          const budgetLine = budget?.status === "warning" || budget?.status === "unknown" ? `\n\n[${describeTokenBudget(budget)}]` : "";
           // 顾问输出按不可信源正文转义；包裹头 [顾问建议] 只由本应用生成、只出现这一次。卡片快照仍存原文。
           const adviceBody = escapeAdvisorBody(result.text);
           return textResult(`[顾问建议]\n${adviceBody}${budgetLine}`, {
@@ -1485,7 +1419,7 @@ export default defineApp(async (sdk) => {
             outcome: finalOutcome,
             truncated: finalOutcome === "truncated",
             budget,
-            budgetWarning: budget.status === "warning",
+            budgetWarning: budget?.status === "warning",
             messages: projection.count,
             kept: projection.kept,
             dropped: projection.dropped,
@@ -1692,16 +1626,7 @@ export default defineApp(async (sdk) => {
     "turnTokenBudget",
     "sessionTokenBudget",
   ];
-  const NUMBER_RANGES = {
-    reviewEverySteps: [1, 500],
-    maxWords: [50, 2000],
-    timeoutSec: [TIMEOUT_SEC_MIN, TIMEOUT_SEC_MAX],
-    contextCharBudget: [2000, 400000],
-    toolResultMaxChars: [200, 50000],
-    keepRecentMessages: [5, 500],
-    turnTokenBudget: [0, TURN_TOKEN_BUDGET_MAX],
-    sessionTokenBudget: [0, SESSION_TOKEN_BUDGET_MAX],
-  };
+  /** 数值设置范围来自 lib/config.js 的 SETTING_RANGES（与 normalizeConfig 共用唯一来源）。 */
 
   /** 模型目录里能安全给设置页看的字段（不带凭据/秘密）。 */
   function publicModel(model) {
@@ -1810,7 +1735,7 @@ export default defineApp(async (sdk) => {
         if (typeof value !== "boolean") return { error: `${key} 必须是布尔值` };
         patch[key] = value;
       } else {
-        const [min, max] = NUMBER_RANGES[key];
+        const [min, max] = SETTING_RANGES[key];
         const parsed = typeof value === "number" ? value : Number.parseFloat(String(value ?? ""));
         if (!Number.isFinite(parsed)) return { error: `${key} 必须是数字` };
         patch[key] = Math.min(max, Math.max(min, Math.round(parsed)));
@@ -2344,7 +2269,7 @@ export default defineApp(async (sdk) => {
 
     // 本 App 自己的 advisor 调用（含 tool_call 桥接）不计工具执行次数，也不触发审阅。
     if (isOwnToolInvocation(invocation)) {
-      if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} skipped=own-advisor count=unchanged`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: tool=${toolName} skipped=own-advisor count=unchanged`);
       return undefined;
     }
 
@@ -2366,11 +2291,11 @@ export default defineApp(async (sdk) => {
       runtime?.syncChannel === "native" &&
       runtime?.syncPhases?.review?.claimed === true;
     if (runtime?.syncPhases?.review?.claimed && !onDemandNative) {
-      if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} skipped=sync-review status=${runtime.syncStatus} count=unchanged`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: tool=${toolName} skipped=sync-review status=${runtime.syncStatus} count=unchanged`);
       return undefined;
     }
     if (cfg.mode !== "periodic") {
-      if (cfg.debug) await log(`hana-advisor-mode debug: tool=${toolName} skipped=mode-${cfg.mode} count=unchanged`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: tool=${toolName} skipped=mode-${cfg.mode} count=unchanged`);
       return undefined;
     }
 
@@ -2382,7 +2307,7 @@ export default defineApp(async (sdk) => {
       // 每次工具执行计 1（含错误结果 isError）；纯 assistant 消息不会走到这个钩子。
       st.toolCount += 1;
       if (cfg.debug) {
-        await log(
+        await logDebug(
           `hana-advisor-mode debug: tool=${toolName} counted=1 count=${st.toolCount} every=${cfg.reviewEverySteps} error=${invocation?.isError === true}`,
         );
       }
@@ -2396,9 +2321,9 @@ export default defineApp(async (sdk) => {
           st.nativeReviewDueAt = Date.now();
           await armNativeAfterToolsReviewer();
           scheduleNativeDisarmForPending();
-          if (cfg.debug) await log(`hana-advisor-mode debug: native after-tools armed count=${st.toolCount} every=${every}`);
+          if (cfg.debug) await logDebug(`hana-advisor-mode debug: native after-tools armed count=${st.toolCount} every=${every}`);
         } else if (cfg.debug) {
-          await log(`hana-advisor-mode debug: native after-tools waiting count=${st.toolCount} every=${every}${st.reviewing ? " reviewing" : ""}`);
+          await logDebug(`hana-advisor-mode debug: native after-tools waiting count=${st.toolCount} every=${every}${st.reviewing ? " reviewing" : ""}`);
         }
         return undefined;
       }
@@ -2420,7 +2345,7 @@ export default defineApp(async (sdk) => {
           st.notified = true;
           st.stats.injected += 1;
           if (cfg.debug) {
-            await log(`hana-advisor-mode debug: tool=${toolName} appended=true count=${st.toolCount} every=${cfg.reviewEverySteps}`);
+            await logDebug(`hana-advisor-mode debug: tool=${toolName} appended=true count=${st.toolCount} every=${cfg.reviewEverySteps}`);
           }
           if (!validateConfig(cfg)) return undefined;
           if (shape.kind === "array") {
@@ -2443,11 +2368,11 @@ export default defineApp(async (sdk) => {
         if (stale || (typeof notice.turn === "number" && notice.turn !== st.turn)) {
           st.stats.dropped += 1;
           await log("hana-advisor-mode: 待回传的未审提示无法确认身份或已过期（fail-closed），不追加");
-          if (cfg.debug) await log("hana-advisor-mode debug: pending unreviewed notice dropped stale");
+          if (cfg.debug) await logDebug("hana-advisor-mode debug: pending unreviewed notice dropped stale");
         } else {
           st.stats.notices += 1;
           if (cfg.debug) {
-            await log(`hana-advisor-mode debug: tool=${toolName} appended=true notice=${notice.outcome} count=${st.toolCount} every=${cfg.reviewEverySteps}`);
+            await logDebug(`hana-advisor-mode debug: tool=${toolName} appended=true notice=${notice.outcome} count=${st.toolCount} every=${cfg.reviewEverySteps}`);
           }
           if (!validateConfig(cfg)) return undefined;
           if (shape.kind === "array") {
@@ -2461,16 +2386,16 @@ export default defineApp(async (sdk) => {
       // 2) 到点就在后台发起下一次审阅，不等结果。
       if (st.toolCount % cfg.reviewEverySteps === 0 && !st.reviewing) {
         if (cfg.debug) {
-          await log(`hana-advisor-mode debug: review triggered count=${st.toolCount} every=${cfg.reviewEverySteps} threshold=${st.toolCount / cfg.reviewEverySteps}`);
+          await logDebug(`hana-advisor-mode debug: review triggered count=${st.toolCount} every=${cfg.reviewEverySteps} threshold=${st.toolCount / cfg.reviewEverySteps}`);
         }
         startReview({ sessionKey: key, st, invocation: { ...invocation, toolName }, cfg });
       } else if (cfg.debug) {
         const reason = st.reviewing ? "reviewing" : "below-threshold";
-        await log(`hana-advisor-mode debug: review skipped reason=${reason} count=${st.toolCount} every=${cfg.reviewEverySteps}`);
+        await logDebug(`hana-advisor-mode debug: review skipped reason=${reason} count=${st.toolCount} every=${cfg.reviewEverySteps}`);
       }
 
       if (cfg.debug) {
-        await log(`hana-advisor-mode debug: tool=${toolName} appended=false count=${st.toolCount} every=${cfg.reviewEverySteps}`);
+        await logDebug(`hana-advisor-mode debug: tool=${toolName} appended=false count=${st.toolCount} every=${cfg.reviewEverySteps}`);
       }
       return undefined;
     } finally {
@@ -2563,7 +2488,7 @@ export default defineApp(async (sdk) => {
           st.stats.notTriggered += 1;
           structuredResult(st, "delivery", { outcome: "not_triggered", elapsedMs: Date.now() - startedAt, reason: "legacy_reviewed", error: null }, turn);
           void store.save();
-          if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped legacy userCount=${branch.userCount}`);
+          if (cfg.debug) await logDebug(`hana-advisor-mode debug: delivery skipped legacy userCount=${branch.userCount}`);
           return;
         }
 
@@ -2576,14 +2501,14 @@ export default defineApp(async (sdk) => {
           st.stats.duplicates += 1;
           structuredResult(st, "delivery", { outcome: "skipped_duplicate", elapsedMs: Date.now() - startedAt, reason: "already_reviewed", error: null }, turn);
           void store.save();
-          if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped duplicate object=${branch.objectKey}`);
+          if (cfg.debug) await logDebug(`hana-advisor-mode debug: delivery skipped duplicate object=${branch.objectKey}`);
           return;
         }
         if (d.reviews >= DELIVERY_MAX_REVIEWS) {
           st.stats.notTriggered += 1;
           structuredResult(st, "delivery", { outcome: "not_triggered", elapsedMs: Date.now() - startedAt, reason: "max_reviews", error: null }, turn);
           void store.save();
-          if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped maxReviews=${d.reviews}`);
+          if (cfg.debug) await logDebug(`hana-advisor-mode debug: delivery skipped maxReviews=${d.reviews}`);
           return;
         }
         const sameObjectRetry = d.lastAttemptKey === branch.objectKey && isFailureOutcome(d.lastOutcome);
@@ -2592,7 +2517,7 @@ export default defineApp(async (sdk) => {
             st.stats.notTriggered += 1;
             structuredResult(st, "delivery", { outcome: "not_triggered", elapsedMs: Date.now() - startedAt, reason: "retry_backoff", error: null }, turn);
             void store.save();
-            if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped retryBackoff object=${branch.objectKey}`);
+            if (cfg.debug) await logDebug(`hana-advisor-mode debug: delivery skipped retryBackoff object=${branch.objectKey}`);
             return;
           }
         } else if (d.reviews >= 1) {
@@ -2601,7 +2526,7 @@ export default defineApp(async (sdk) => {
             st.stats.notTriggered += 1;
             structuredResult(st, "delivery", { outcome: "not_triggered", elapsedMs: Date.now() - startedAt, reason: "no_new_steps", error: null }, turn);
             void store.save();
-            if (cfg.debug) await log(`hana-advisor-mode debug: delivery skipped noNewSteps reviews=${d.reviews}`);
+            if (cfg.debug) await logDebug(`hana-advisor-mode debug: delivery skipped noNewSteps reviews=${d.reviews}`);
             return;
           }
         }
@@ -2691,7 +2616,7 @@ export default defineApp(async (sdk) => {
         if (outcome === "no_concerns") {
           st.stats.silent += 1;
           d.lastObjectKey = branch.objectKey;
-          if (cfg.debug) await log("hana-advisor-mode debug: delivery silent");
+          if (cfg.debug) await logDebug("hana-advisor-mode debug: delivery silent");
           return;
         }
 
@@ -2811,7 +2736,7 @@ export default defineApp(async (sdk) => {
             // 核对空闲到真正写回之间会话又忙起来了：宿主的 send-custom 会把它排成 followUp/steer 进当前回合。
             await log(`hana-advisor-mode: 会话在核对后转为忙碌，交付前建议以 ${sent.mode} 方式进入当前回合`);
           }
-          if (cfg.debug) await log(`hana-advisor-mode debug: delivery sent mode=${sent.mode ?? "?"}`);
+          if (cfg.debug) await logDebug(`hana-advisor-mode debug: delivery sent mode=${sent.mode ?? "?"}`);
         } else {
           st.stats.dropped += 1;
           d.lastObjectKey = branch.objectKey;
@@ -2841,7 +2766,7 @@ export default defineApp(async (sdk) => {
       return messages.some(
         (message) =>
           message?.role === "advisorReview" &&
-          message.customType === `app:${APP_ID}/${DELIVERY_CUSTOM_TYPE}` &&
+          message.customType === TRUSTED_DELIVERY_CUSTOM_TYPE &&
           message.content === content,
       );
     } catch {
@@ -2952,7 +2877,7 @@ export default defineApp(async (sdk) => {
     waitingOwners.set(id, owner);
     return queueStatus(id, WAITING_STATUS_ID, owner, waitingOwners, { visible: false });
   }
-  async function setInputStatus(session, text, visible) {
+  async function setInputStatus(session, visible) {
     const record = await control.resolve(session);
     if (!record) return false;
     if (!visible) await clearSessionWaiting(record.id);
@@ -3141,14 +3066,14 @@ export default defineApp(async (sdk) => {
     void syncProbeTool();
     if (cfg.sessionAdvisor === "off") return disabled();
     if (cfg.mode !== "periodic") {
-      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=config mode=${cfg.mode}`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} skipped reason=config mode=${cfg.mode}`);
       return undefined;
     }
 
     // 注册成功不等于已授权：该阶段能可靠读到授权且未授权时交给后台路径接管（不在这里计数）。
     const runtime = await resolveReviewRuntime(cfg);
     if (runtime.syncPhases?.review?.denied) {
-      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=not-authorized count=unchanged`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} skipped reason=not-authorized count=unchanged`);
       return undefined;
     }
     // 宿主策略只在实收声明后使用；原生通道不传 reviewPolicy，改用载荷里的绝对 deadlineMs。
@@ -3163,7 +3088,7 @@ export default defineApp(async (sdk) => {
     const countedResults = results.filter((result) => !isOwnToolInvocation(result));
     if (countedResults.length === 0) {
       if (cfg.debug) {
-        await log(`hana-advisor-mode debug: ${tag} batch=0 raw=${results.length} skipped=no-counted-tool-results`);
+        await logDebug(`hana-advisor-mode debug: ${tag} batch=0 raw=${results.length} skipped=no-counted-tool-results`);
       }
       return undefined;
     }
@@ -3176,14 +3101,14 @@ export default defineApp(async (sdk) => {
     let after;
     if (nativeOnDemand) {
       if (!st.nativeReviewDue) {
-        if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=not-due count=${st.toolCount} every=${every}`);
+        if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} skipped reason=not-due count=${st.toolCount} every=${every}`);
         return undefined;
       }
       st.nativeReviewDue = false;
       st.nativeReviewDueAt = 0;
       after = st.toolCount;
       if (cfg.debug) {
-        await log(`hana-advisor-mode debug: ${tag} armed batch=${countedResults.length} raw=${results.length} count=${after} every=${every}`);
+        await logDebug(`hana-advisor-mode debug: ${tag} armed batch=${countedResults.length} raw=${results.length} count=${after} every=${every}`);
       }
       void store.save();
     } else {
@@ -3192,7 +3117,7 @@ export default defineApp(async (sdk) => {
       st.toolCount = after;
       const crossed = Math.floor(after / every) > Math.floor(before / every);
       if (cfg.debug) {
-        await log(
+        await logDebug(
           `hana-advisor-mode debug: ${tag} batch=${countedResults.length} raw=${results.length} count=${before}->${after} every=${every} crossed=${crossed} error=${countedResults.some((result) => result?.isError === true)}`,
         );
       }
@@ -3203,19 +3128,19 @@ export default defineApp(async (sdk) => {
     if (st.reviewing) {
       st.stats.skipped += 1;
       st.stats.notTriggered += 1;
-      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=reviewing count=${after} every=${every}`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} skipped reason=reviewing count=${after} every=${every}`);
       void store.save();
       return undefined;
     }
     if (!gate.tryAcquire()) {
       st.stats.skipped += 1;
       st.stats.notTriggered += 1;
-      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=concurrency count=${after} every=${every}`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} skipped reason=concurrency count=${after} every=${every}`);
       void store.save();
       return undefined;
     }
     if (cfg.debug) {
-      await log(`hana-advisor-mode debug: ${tag} triggered count=${after} every=${every} threshold=${Math.floor(after / every)}`);
+      await logDebug(`hana-advisor-mode debug: ${tag} triggered count=${after} every=${every} threshold=${Math.floor(after / every)}`);
     }
 
     const reviewOwner = Symbol("review");
@@ -3419,7 +3344,7 @@ export default defineApp(async (sdk) => {
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       st.notified = true;
       st.stats.injected += 1;
-      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} appended chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} appended chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
       return { action: "append", entries: [entry] };
     } catch (error) {
       if (controlStale(cfg)) return disabledResult();
@@ -3488,7 +3413,7 @@ export default defineApp(async (sdk) => {
     const runtime = await resolveReviewRuntime(cfg);
     if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
     if (runtime.syncPhases?.delivery?.denied) {
-      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=not-authorized`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} skipped reason=not-authorized`);
       return undefined;
     }
     // 宿主策略只在实收声明后使用；原生通道不传 reviewPolicy，改用载荷里的绝对 deadlineMs。
@@ -3592,9 +3517,10 @@ export default defineApp(async (sdk) => {
     };
     // 答复哈希在入口就能算：即使生命周期在模型解析/读会话/等待状态阶段超时，也能尽可能绑定失败键。
     const answerHash = hashText(assistantTextOf(message));
-    // 失败键绑定：同答复 + 同一请求证据（requestKey + progressKey）+ 有效模型/思考档次。
+    // 交付上下文去重键（既作成功去重键 syncDeliveryHash，也作失败键 syncDeliveryFailedKey）：
+    // 同答复 + 同一请求证据（requestKey + progressKey）+ 有效模型/思考档次。
     // 尚未读到分支时用占位值（unresolved），模型取已解析或配置中的有效模型；读到后自然用真实证据。
-    const currentFailureKey = () => {
+    const deliveryContextKey = () => {
       const targetModelKey = target?.provider && target?.model ? `${target.provider}/${target.model}` : `${cfg.advisorProvider}/${cfg.advisorModel}`;
       return `${answerHash}|${branch?.requestKey || "no-user"}|${branch ? branch.progressKey : "unresolved"}|${targetModelKey}|${cfg.advisorThinkingLevel || ""}`;
     };
@@ -3604,7 +3530,7 @@ export default defineApp(async (sdk) => {
       st.syncDeliveryApproved = previousApproved;
       st.syncDeliveryRevisionRequested = previousRevisionRequested;
       // 分支身份尚未读取成功时不缓存占位失败，后续钩子允许重新探测。
-      st.syncDeliveryFailedKey = branch ? currentFailureKey() : previousSyncFailedKey;
+      st.syncDeliveryFailedKey = branch ? deliveryContextKey() : previousSyncFailedKey;
     };
     const restoreAttemptState = () => {
       if (controlStale(cfg)) return;
@@ -3663,7 +3589,7 @@ export default defineApp(async (sdk) => {
       // 同一份最终答复在同一份请求证据下已经处理过（模型没有改就再交一次）：不再重复审，避免循环。
       // 「处理过」不等于「明确无意见」：同文再次出现一律普通 pass，不从重复命中推出通过，也不签发第二张回执。
       // 新增工具证据、换模型或思考档次后键不同，允许重新审阅。
-      if (st.syncDeliveryHash === currentFailureKey()) {
+      if (st.syncDeliveryHash === deliveryContextKey()) {
         st.stats.duplicates += 1;
         const wasApproved = st.syncDeliveryApproved === true;
         const afterRevision = st.syncDeliveryRevisionRequested === true;
@@ -3680,7 +3606,7 @@ export default defineApp(async (sdk) => {
           decision: duplicateDecision,
         }, turn);
         if (cfg.debug) {
-          await log(`hana-advisor-mode debug: ${tag} skipped duplicate answer (approved=${wasApproved} afterRevision=${afterRevision})`);
+          await logDebug(`hana-advisor-mode debug: ${tag} skipped duplicate answer (approved=${wasApproved} afterRevision=${afterRevision})`);
         }
         // 重复命中一律普通 pass：pass 不携带 entries，也不带 reviewed/outcome。
         return { action: "pass" };
@@ -3696,7 +3622,7 @@ export default defineApp(async (sdk) => {
       target = targetStep.value;
       // 失败键绑定：同答复 + 同一请求证据（requestKey + progressKey）+ 有效模型与思考档次。
       // 换模型/换档次/新证据后键不同，仍会重新审阅；同答复同配置重遇只跳过不冒充已审。
-      const failureKey = currentFailureKey();
+      const failureKey = deliveryContextKey();
       if (st.syncDeliveryFailedKey === failureKey) {
         structuredResult(st, "delivery", { outcome: "not_triggered", elapsedMs: Date.now() - startedAt, reason: "previous_failure", error: "同答复上次审阅未完成，本轮不重复调用", decision: buildDecision({ status: DECISION_STATUSES.SKIPPED, reason: "previous_failure", coverage: null }) }, turn);
         await log("hana-advisor-mode: 同步交付审阅跳过：同答复同配置上次审阅未完成，不冒充已审，返回 fail 放行");
@@ -3780,7 +3706,7 @@ export default defineApp(async (sdk) => {
         return { action: "fail", reason: `顾问审阅未完成（${outcome}）：${reason}` };
       }
       // 「处理过」与「明确无意见」分开记录：去重键只防重复调用，不代表通过。
-      st.syncDeliveryHash = currentFailureKey();
+      st.syncDeliveryHash = deliveryContextKey();
       st.syncDeliveryFailedKey = null;
       st.syncDeliveryApproved = false;
       st.syncDeliveryRevisionRequested = false;
@@ -3810,7 +3736,7 @@ export default defineApp(async (sdk) => {
           return { action: "pass", reviewed: true, outcome: "no_concerns" };
         }
         if (cfg.debug) {
-          await log(`hana-advisor-mode debug: ${tag} silent without receipt (${decision.reason || "unknown"})`);
+          await logDebug(`hana-advisor-mode debug: ${tag} silent without receipt (${decision.reason || "unknown"})`);
         }
         return { action: "pass" };
       }
@@ -3832,7 +3758,7 @@ export default defineApp(async (sdk) => {
       }
       const entry = fittedEntry.entry;
       st.syncDeliveryRevisionRequested = true;
-      if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} revise round=${round} chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
+      if (cfg.debug) await logDebug(`hana-advisor-mode debug: ${tag} revise round=${round} chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
       if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       // 只能称「已请求修订」；无宿主确认不能称「已写入」。
       return { action: "revise", entries: [entry] };
@@ -3857,7 +3783,7 @@ export default defineApp(async (sdk) => {
       else st.syncDeliveryHash = previousSyncHash;
       if (!(late === "cancelled" || late === "steered")) {
         // 能算出答复/模型/分支就尽量登记失败键，重遇返回 fail 不冒充已审。
-        st.syncDeliveryFailedKey = currentFailureKey();
+        st.syncDeliveryFailedKey = deliveryContextKey();
       }
       await recordSyncFailure(st, "delivery", caughtOutcome, caughtReason, startedAt, target, budget, turn);
       if (late === "cancelled" || late === "steered") return controlStale(cfg) ? disabledResult() : { action: "cancel" };
@@ -3895,7 +3821,7 @@ export default defineApp(async (sdk) => {
     if (cancelled > 0) await log(`hana-advisor-mode: 新一轮开始，取消 ${cancelled} 个在途顾问请求`);
     void store.save();
     // 新一轮开始时把输入栏等待状态隐藏（上轮异常中断时也不会遗留「顾问审阅中」）。
-    void setInputStatus({ sessionId, sessionPath }, null, false);
+    void setInputStatus({ sessionId, sessionPath }, false);
     // 每轮开始重读一次设置：到了这里应用设置表肯定已登记，切模式后的第一个新轮就能纠正。
     void reconcileAdvisorTool();
     void refreshToggle(invocation.session);

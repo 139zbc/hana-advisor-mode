@@ -1,4 +1,5 @@
 import { hana } from "./sdk.js";
+import { followHostTheme } from "./host-theme.js";
 import {
   DECISION_LABELS,
   DECISION_REASON_LABELS,
@@ -308,6 +309,8 @@ async function load() {
 
 async function main() {
   hana.ready();
+  // 首次加载也主动拉一次宿主主题样式表，深色主题下与设置页、建议卡一致。
+  followHostTheme(hana);
   $("refresh").addEventListener("click", load);
   if (typeof ResizeObserver === "function") {
     new ResizeObserver(scheduleHeight).observe(BOARD);
