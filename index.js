@@ -447,6 +447,12 @@ export default defineApp(async (sdk) => {
   const usage = createUsageTracker();
   /** 在途顾问请求：按会话键保存请求级 AbortController，换轮时取消旧请求（不绑定已返回钩子的生命周期 signal）。 */
   const activeRequests = new Map();
+  /** 输入栏状态队列与等待/开关状态归属：按会话归类，会话控制记录被淘汰时一并清理。 */
+  const uiQueues = new Map();
+  const waitingOwners = new Map();
+  const toggleOwners = new Map();
+  /** 每个会话控制记录上一次已刷新的代际；全局配置未变且代际未变时不重复刷新输入栏开关。 */
+  const toggleSynced = new WeakMap();
   const control = createSessionControl(sdk, config, (record) => {
     cancelSessionRequests(record.key, "cancelled");
     const st = state.for(record.key);
@@ -464,7 +470,13 @@ export default defineApp(async (sdk) => {
     st.nativeReviewDueAt = 0;
     clearSessionWaiting(record.id);
     void disarmNativeAfterToolsReviewerIfIdle();
-  }, (pathKey) => pathKey ? state.snapshot().find((row) => pathKeyOf(row.sessionId) === pathKey)?.sessionId : null);
+  }, (pathKey) => pathKey ? state.snapshot().find((row) => pathKeyOf(row.sessionId) === pathKey)?.sessionId : null, {
+    maxSessions: 200,
+    onEvict: (record) => {
+      waitingOwners.delete(record.id);
+      toggleOwners.delete(record.id);
+    },
+  });
   const validateConfig = (cfg) => control.validate(cfg);
   const controlStale = (cfg) => control.stale(cfg);
   const keyFor = (cfg) => cfg?.control?.record.key;
@@ -775,17 +787,19 @@ export default defineApp(async (sdk) => {
   /** Global off is authoritative immediately after its write succeeds; discard queued review payloads before any later re-enable. */
   function clearAllPendingReviews() {
     for (const record of control.records()) {
-      const st = state.for(record.key);
-      if (st.pendingAdvice) st.stats.dropped += 1;
-      if (st.pendingNotice) st.stats.dropped += 1;
-      st.pendingAdvice = null;
-      st.pendingNotice = null;
-      st.nativeReviewDue = false;
-      st.nativeReviewDueAt = 0;
-      st.reviewOwner = null;
-      st.deliveryOwner = null;
-      st.reviewing = false;
-      st.deliveryReviewing = false;
+      const st = state.peek(record.key);
+      if (st) {
+        if (st.pendingAdvice) st.stats.dropped += 1;
+        if (st.pendingNotice) st.stats.dropped += 1;
+        st.pendingAdvice = null;
+        st.pendingNotice = null;
+        st.nativeReviewDue = false;
+        st.nativeReviewDueAt = 0;
+        st.reviewOwner = null;
+        st.deliveryOwner = null;
+        st.reviewing = false;
+        st.deliveryReviewing = false;
+      }
       clearSessionWaiting(record.id);
     }
   }
@@ -849,7 +863,12 @@ export default defineApp(async (sdk) => {
             : !supportsVision
               ? "unsupported"
               : images.length === 0
-                ? resolutionReason || ((info.reasons.reference || 0) >= info.total ? "reference-only" : "unavailable-or-limit")
+                ? resolutionReason ||
+                  ((info.reasons.reference || 0) >= info.total
+                    ? "reference-only"
+                    : (info.reasons.compacted || 0) >= info.total
+                      ? "compacted"
+                      : "unavailable-or-limit")
                 : images.length < info.total
                   ? "partial"
                   : null,
@@ -1064,6 +1083,9 @@ export default defineApp(async (sdk) => {
   const restored = await store.load();
   if (restored) await note(`hana-advisor-mode: 已从存储恢复 ${restored} 个会话的统计`);
 
+  /** advice:index 的读-改-写串行化：多会话并发保存建议时不互相覆盖索引，避免遗留孤儿建议键。 */
+  let adviceIndexWrites = Promise.resolve();
+
   /**
    * 保存一次建议的快照，返回卡片路线（带 advice=<id>）与记录 id；任何一步失败返回 null。
    * 每次建议一个独立快照，旧卡重挂时不会被同一会话或全局最新建议覆盖。
@@ -1076,14 +1098,18 @@ export default defineApp(async (sdk) => {
       await sdk.storage.global.set(`${ADVICE_ITEM_PREFIX}${id}`, record);
       if (sessionId) await sdk.storage.global.set(adviceSessionKey(sessionId), record);
       await sdk.storage.global.set(ADVICE_LATEST_KEY, record);
-      const previous = await sdk.storage.global.get(ADVICE_INDEX_KEY, []);
-      const list = Array.isArray(previous) ? previous.filter((item) => typeof item === "string") : [];
-      list.push(id);
-      while (list.length > ADVICE_KEEP) {
-        const oldest = list.shift();
-        if (oldest) await sdk.storage.global.delete(`${ADVICE_ITEM_PREFIX}${oldest}`);
-      }
-      await sdk.storage.global.set(ADVICE_INDEX_KEY, list);
+      const indexTask = adviceIndexWrites.then(async () => {
+        const previous = await sdk.storage.global.get(ADVICE_INDEX_KEY, []);
+        const list = Array.isArray(previous) ? previous.filter((item) => typeof item === "string") : [];
+        list.push(id);
+        while (list.length > ADVICE_KEEP) {
+          const oldest = list.shift();
+          if (oldest) await sdk.storage.global.delete(`${ADVICE_ITEM_PREFIX}${oldest}`);
+        }
+        await sdk.storage.global.set(ADVICE_INDEX_KEY, list);
+      });
+      adviceIndexWrites = indexTask.catch(() => {});
+      await indexTask;
       return { id, route: adviceRoute(id) };
     } catch (error) {
       await log(`hana-advisor-mode: 保存卡片数据失败：${reasonOf(error)}`);
@@ -1211,7 +1237,22 @@ export default defineApp(async (sdk) => {
           let hasSessionContent = messages.some((message) => projectMessage(message).length > 0);
           // 仅按需咨询在模型支持视觉且宿主提供正式资源接口时，尝试解析当前分支最近 1 张可信引用图。
           // 图片失败只影响附图；配置/会话/分支守卫失效则不发任何模型请求。
+          // 压缩点之后一个 hanaImage 引用都没有时完全不进入图片路径：不额外读会话、不哈希、不做最终守卫。
+          const hasImageReference = (() => {
+            let from = 0;
+            for (let i = messages.length - 1; i >= 0; i -= 1) {
+              if (messages[i]?.role === "compactionSummary") { from = i + 1; break; }
+            }
+            for (let i = from; i < messages.length; i += 1) {
+              const message = messages[i];
+              if (!message || typeof message !== "object") continue;
+              const parts = partsOf(message.content);
+              if (parts.some((part) => part?.type === "text" && part.hanaImage && typeof part.hanaImage === "object")) return true;
+            }
+            return false;
+          })();
           const imageAttempt = hasSessionContent &&
+            hasImageReference &&
             modelSupportsVision(target?.info) &&
             typeof sdk.resources?.stat === "function" &&
             typeof sdk.resources?.read === "function";
@@ -1246,7 +1287,7 @@ export default defineApp(async (sdk) => {
               ticket,
               validateConfig,
               confirmConfig: (session, tk) => readConfirmedConfig("advisor", session, tk),
-              turnOf: (current) => state.for(keyFor(current)).turn,
+              turnOf: (current) => state.peek(keyFor(current))?.turn ?? 0,
               expectedFingerprint: initialFingerprint,
             }));
             if (prepStep.aborted) {
@@ -1274,7 +1315,8 @@ export default defineApp(async (sdk) => {
             if (prep?.imageInfo) imageInfoOverride = prep.imageInfo;
             // 无论附图成功还是资源失败后继续文字咨询，模型前都再做正式配置确认 + entries 快照复核；
             // 最后一个 await 是 entries，之后只做同步校验再启动模型流。
-            const finalGuard = async () => {
+            // 没有任何图片候选（no-image）时准备器没有触碰资源接口，无需再做一次全量 entries 复核。
+            const finalGuard = prep?.outcome?.reason === "no-image" ? null : async () => {
               const latestCfg = await readConfirmedConfig("advisor", { sessionId: cfg.control.record.id, sessionPath }, ticket);
               if (!latestCfg || !validateConfig(latestCfg) || !validateConfig(cfg)) {
                 return { ok: false, reason: "config-changed" };
@@ -1296,26 +1338,28 @@ export default defineApp(async (sdk) => {
               if (st.turn !== turn) return { ok: false, reason: "session-changed" };
               return { ok: true };
             };
-            const guardStep = await lifecycle.guard(finalGuard());
-            if (guardStep.aborted) {
-              const abortedOutcome = guardStep.outcome;
-              return fail(abortedOutcome, outcomeReasonText(abortedOutcome, lifecycle.deadlineMs), null, budget);
-            }
-            if (guardStep.error) {
-              return fail("unknown", "图片读取后守卫失败，未调用顾问模型", null, budget);
-            }
-            if (!guardStep.value?.ok) {
-              const outcome = lifecycle.aborted() ? lifecycle.outcome() : st.turn !== turn ? "steered" : "cancelled";
-              const guardReason = guardStep.value?.reason;
-              const reason = outcome === "steered" || outcome === "timed_out"
-                ? outcomeReasonText(outcome, lifecycle.deadlineMs)
-                : guardReason === "config-changed"
-                  ? "顾问设置已变更，本次顾问调用取消"
-                  : "会话分支已变更，本次顾问调用取消";
-              return fail(outcome, reason, null, budget);
-            }
-            if (!validateConfig(cfg)) {
-              return fail("cancelled", "顾问设置已变更，本次顾问调用取消", null, budget);
+            if (finalGuard) {
+              const guardStep = await lifecycle.guard(finalGuard());
+              if (guardStep.aborted) {
+                const abortedOutcome = guardStep.outcome;
+                return fail(abortedOutcome, outcomeReasonText(abortedOutcome, lifecycle.deadlineMs), null, budget);
+              }
+              if (guardStep.error) {
+                return fail("unknown", "图片读取后守卫失败，未调用顾问模型", null, budget);
+              }
+              if (!guardStep.value?.ok) {
+                const outcome = lifecycle.aborted() ? lifecycle.outcome() : st.turn !== turn ? "steered" : "cancelled";
+                const guardReason = guardStep.value?.reason;
+                const reason = outcome === "steered" || outcome === "timed_out"
+                  ? outcomeReasonText(outcome, lifecycle.deadlineMs)
+                  : guardReason === "config-changed"
+                    ? "顾问设置已变更，本次顾问调用取消"
+                    : "会话分支已变更，本次顾问调用取消";
+                return fail(outcome, reason, null, budget);
+              }
+              if (!validateConfig(cfg)) {
+                return fail("cancelled", "顾问设置已变更，本次顾问调用取消", null, budget);
+              }
             }
           }
           const input = buildAdvisorInput(messages, {
@@ -1489,6 +1533,12 @@ export default defineApp(async (sdk) => {
             elapsedMs: Date.now() - startedAt,
           });
         } finally {
+          // 兜底：保存卡片等后续步骤发现配置失效时早退，遗留的 pending 名额必须退回，避免同上下文被锁死为 in_flight。
+          if (claim) {
+            const own = claim;
+            claim = null;
+            releaseOwnAttempt(st, { turn, kind: "consult", contextHash, claim: own }, "unsettled-exit");
+          }
           stopPoll();
           untrack();
           lifecycle.dispose();
@@ -1521,7 +1571,7 @@ export default defineApp(async (sdk) => {
           control,
           validateConfig,
           confirmConfig: (session, ticket) => readConfirmedConfig("advisor_image_probe", session, ticket),
-          turnOf: (cfg) => state.for(keyFor(cfg)).turn,
+          turnOf: (cfg) => state.peek(keyFor(cfg))?.turn ?? 0,
           onConfigConfirmed: (cfg) => {
             setToolWanted(cfg);
             void syncAdvisorTool();
@@ -1605,7 +1655,7 @@ export default defineApp(async (sdk) => {
     probeWanted = toolWanted && probeSupported;
   }
 
-  /** 重读设置（跳过缓存）后对一次工具可见性。 */
+  /** 重读设置（跳过缓存）后对一次工具可见性；返回已确认的配置（未确认时为 null）。 */
   async function reconcileAdvisorTool() {
     const cfg = await config.read({ fresh: true });
     setToolWanted(validateConfig(cfg) ? cfg : null);
@@ -1618,6 +1668,7 @@ export default defineApp(async (sdk) => {
       cancelAllRequests("cancelled");
       clearAllPendingReviews();
     }
+    return validateConfig(cfg) ? cfg : null;
   }
 
   // 启动时先对一次（此时应用设置表可能还没登记，读到默认值按需咨询；之后定时对账与钩子会纠正）。
@@ -1802,7 +1853,14 @@ export default defineApp(async (sdk) => {
   if (typeof sdk.routes?.register === "function") {
     try {
       await sdk.routes.register((app) => {
-        app.get("/settings", async (c) => c.json(await settingsState()));
+        app.get("/settings", async (c) => {
+          try {
+            return c.json(await settingsState());
+          } catch (error) {
+            await log(`hana-advisor-mode: 设置页读取失败：${reasonOf(error)}`);
+            return c.json({ error: `读取失败：${reasonOf(error)}` }, 500);
+          }
+        });
         app.post("/settings", async (c) => {
           let body;
           try {
@@ -1818,7 +1876,12 @@ export default defineApp(async (sdk) => {
             await log(`hana-advisor-mode: 设置页保存失败：${reasonOf(error)}`);
             return c.json({ error: `保存失败：${reasonOf(error)}` }, 500);
           }
-          return c.json({ ...(await settingsState()), saved: Object.keys(result.patch) });
+          try {
+            return c.json({ ...(await settingsState()), saved: Object.keys(result.patch) });
+          } catch (error) {
+            await log(`hana-advisor-mode: 设置已写入但回读失败：${reasonOf(error)}`);
+            return c.json({ error: `已保存，但回读设置失败：${reasonOf(error)}` }, 500);
+          }
         });
       });
     } catch (error) {
@@ -2213,6 +2276,11 @@ export default defineApp(async (sdk) => {
           // 异常兜底本身再出错也不向后台 Promise 泄露未处理拒绝。
         }
       } finally {
+        if (claim) {
+          const own = claim;
+          claim = null;
+          releaseOwnAttempt(st, { turn, kind: "review", contextHash, claim: own }, "unsettled-exit");
+        }
         stopPoll();
         untrack();
         lifecycle.dispose();
@@ -2856,9 +2924,6 @@ export default defineApp(async (sdk) => {
   // 宿主只认清单 contributes.ui.inputStatus 里声明过的 id，且 sessionId 必须是会话清单的 sess_ id；
   // 钩子给的 session.sessionId 是 Pi 的会话 UUID，拿它去 set 会被拒（Input status target session is unavailable），
   // 所以按 sessionPath 问 session:context 要清单里的 sessionId 并缓存。
-  const uiQueues = new Map();
-  const waitingOwners = new Map();
-  const toggleOwners = new Map();
   function queueStatus(sessionId, id, owner, owners, patch) {
     const key = sessionId + ":" + id;
     const previous = uiQueues.get(key) || Promise.resolve();
@@ -2884,12 +2949,13 @@ export default defineApp(async (sdk) => {
     if (!visible) await clearSessionWaiting(record.id);
     return true;
   }
-  async function refreshToggle(session, ticket = control.ticket()) {
-    const cfg = await control.read(session, ticket);
+  async function refreshToggle(session, ticket = control.ticket(), globalCfg = null) {
+    const cfg = await control.read(session, ticket, globalCfg ? { globalCfg } : undefined);
     if (!cfg) return null;
     const id = cfg.control.record.id;
     const owner = {};
     toggleOwners.set(id, owner);
+    toggleSynced.set(cfg.control.record, cfg.control.generation);
     const text = cfg.globalMode === "off" ? "顾问：关（全局关闭）" : cfg.sessionAdvisor === "off" ? "顾问：关（本会话）" : "顾问：开（跟随全局）";
     await queueStatus(id, "advisor-toggle", owner, toggleOwners, { text, visible: true });
     return cfg;
@@ -3340,10 +3406,10 @@ export default defineApp(async (sdk) => {
         return { action: "fail", reason: `顾问审阅未完成（条目无效：${fittedEntry.reason}）` };
       }
       const entry = fittedEntry.entry;
+      if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       st.notified = true;
       st.stats.injected += 1;
       if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} appended chars=${entry.content.length} bytes=${fittedEntry.bytes}`);
-      if (!validateConfig(cfg)) return await invalidConfigHookResult(cfg);
       return { action: "append", entries: [entry] };
     } catch (error) {
       if (controlStale(cfg)) return disabledResult();
@@ -3366,6 +3432,11 @@ export default defineApp(async (sdk) => {
       if (late === "cancelled" || late === "steered") return controlStale(cfg) ? disabledResult() : { action: "cancel" };
       return { action: "fail", reason: `顾问审阅未完成（${caughtOutcome}）：${caughtReason}` };
     } finally {
+      if (claim) {
+        const own = claim;
+        claim = null;
+        releaseOwnAttempt(st, { turn, kind: "review", contextHash, claim: own }, "unsettled-exit");
+      }
       wait.dispose();
       if (clearWaiting) await clearWaiting();
       untrack();
@@ -3424,13 +3495,29 @@ export default defineApp(async (sdk) => {
     // 轮次上限：原生通道用注册时传给宿主的 maxRevisions（宿主允许的上限 2）；
     // 旧通道优先用宿主声明的 maxRevisions，否则用 App 自身上限（与 V3 默认 3 一致）。
     const maxRounds = source === "native" ? NATIVE_REVIEW_MAX_REVISIONS : hostPolicy.valid ? hostPolicy.policy.maxRevisions : EARLY_DELIVERY_MAX_ROUNDS;
-    if (hostRound !== null && hostRound >= maxRounds) {
-      await log(`hana-advisor-mode: 交付修订达到上限（${maxRounds} 轮），放行结束；新稿未再验收`);
-      return { action: "pass" };
-    }
 
     const key = keyFor(cfg);
     const st = state.for(key);
+    const startedAt = Date.now();
+    /** 达到修订轮次上限：写入未送审统计与 max_rounds 结论，不签发回执，放行；同一轮只记一次日志。 */
+    const finishAtRoundLimit = async (round) => {
+      st.stats.notTriggered += 1;
+      // 上限后的新稿没有再验收：明确显示「达到上限，未确认」，不签发回执。
+      structuredResult(st, "delivery", {
+        outcome: "not_triggered",
+        elapsedMs: Date.now() - startedAt,
+        reason: "max_rounds",
+        error: null,
+        decision: buildDecision({ status: DECISION_STATUSES.SKIPPED, reason: "max_rounds", coverage: null }),
+      }, st.turn);
+      if (st.syncBudgetNotified !== round) {
+        st.syncBudgetNotified = round;
+        await log(`hana-advisor-mode: 交付修订达到上限（${maxRounds} 轮），放行结束；新稿未再验收`);
+      }
+      return { action: "pass" };
+    };
+    // 宿主给的 round 已到上限：不必读会话，统一走统计与结论写入（原生通道的 round 恒为非负整数，以前在这里直接早退会绕过统计）。
+    if (hostRound !== null && hostRound >= maxRounds) return await finishAtRoundLimit(hostRound);
     if (st.deliveryReviewing) return undefined;
     if (!gate.tryAcquire()) {
       st.stats.skipped += 1;
@@ -3443,7 +3530,6 @@ export default defineApp(async (sdk) => {
     st.deliveryOwner = deliveryOwner;
     st.deliveryReviewing = true;
     const turn = st.turn;
-    const startedAt = Date.now();
     const sessionRef = { sessionId, sessionPath };
     // 共用预算函数：旧通道从收到事件开始计时、扣除配置与权限探测耗时；原生通道用宿主给的绝对 deadlineMs；
     // 宿主声明 reviewPolicy 时优先用宿主上限。
@@ -3562,22 +3648,7 @@ export default defineApp(async (sdk) => {
       previousApproved = st.syncDeliveryApproved;
       previousRevisionRequested = st.syncDeliveryRevisionRequested;
       const round = hostRound ?? st.syncDeliveryRounds;
-      if (round >= maxRounds) {
-        st.stats.notTriggered += 1;
-        // 第三次修订生成的新稿没有再验收：明确显示「达到上限，未确认」，不签发回执。
-        structuredResult(st, "delivery", {
-          outcome: "not_triggered",
-          elapsedMs: Date.now() - startedAt,
-          reason: "max_rounds",
-          error: null,
-          decision: buildDecision({ status: DECISION_STATUSES.SKIPPED, reason: "max_rounds", coverage: null }),
-        }, turn);
-        if (st.syncBudgetNotified !== round) {
-          st.syncBudgetNotified = round;
-          await log(`hana-advisor-mode: 交付修订达到上限（${maxRounds} 轮），放行结束；新稿未再验收`);
-        }
-        return { action: "pass" };
-      }
+      if (round >= maxRounds) return await finishAtRoundLimit(round);
 
       // 同一份最终答复在同一份请求证据下已经处理过（模型没有改就再交一次）：不再重复审，避免循环。
       // 「处理过」不等于「明确无意见」：同文再次出现一律普通 pass，不从重复命中推出通过，也不签发第二张回执。
@@ -3863,8 +3934,8 @@ export default defineApp(async (sdk) => {
     if (nativeAfterToolsLastDoneAt > 0 && now - nativeAfterToolsLastDoneAt < NATIVE_REVIEW_DISARM_GRACE_MS) return true;
     let pending = false;
     for (const record of control.records()) {
-      const st = state.for(record.key);
-      if (st.nativeReviewDue !== true) continue;
+      const st = state.peek(record.key);
+      if (!st || st.nativeReviewDue !== true) continue;
       const armedAt = typeof st.nativeReviewDueAt === "number" ? st.nativeReviewDueAt : 0;
       if (armedAt > 0 && now - armedAt < NATIVE_REVIEW_DUE_TTL_MS) pending = true;
       else {
@@ -3883,8 +3954,8 @@ export default defineApp(async (sdk) => {
       if (graceEnd > now) at = graceEnd;
     }
     for (const record of control.records()) {
-      const st = state.for(record.key);
-      if (st.nativeReviewDue !== true) continue;
+      const st = state.peek(record.key);
+      if (!st || st.nativeReviewDue !== true) continue;
       const armedAt = typeof st.nativeReviewDueAt === "number" ? st.nativeReviewDueAt : 0;
       const expiresAt = armedAt > 0 ? armedAt + NATIVE_REVIEW_DUE_TTL_MS : now;
       if (expiresAt > now && (at === null || expiresAt < at)) at = expiresAt;
@@ -4018,7 +4089,8 @@ export default defineApp(async (sdk) => {
     if (next === previous) return;
     nativeAfterToolsMode = next;
     for (const record of control.records()) {
-      const st = state.for(record.key);
+      const st = state.peek(record.key);
+      if (!st) continue;
       st.nativeReviewDue = false;
       st.nativeReviewDueAt = 0;
     }
@@ -4206,12 +4278,25 @@ export default defineApp(async (sdk) => {
   }
 
   // 定时对账：设置变更没有任何推送，靠轮询把注册 / 注销对到当前介入方式；顺手按 TTL 刷新成本看板的账本。
+  // 单轮先做一次 fresh 配置读取，全轮共享；只有全局配置语义变化或会话自身代际变化时才刷新输入栏开关，
+  // 不对全部历史会话每 5 秒无差别发起 sessions.context / config.getAll / config.get / inputStatus.set。
+  let lastToggleGlobalCfg = null;
   const toolTimer = setInterval(() => {
-    void reconcileAdvisorTool();
-    void refreshLedger();
-    for (const record of control.records()) {
-      void refreshToggle({ sessionId: record.id, sessionPath: record.sessionPath });
-    }
+    void (async () => {
+      try {
+        const cfg = await reconcileAdvisorTool();
+        await refreshLedger();
+        const globalChanged = cfg !== lastToggleGlobalCfg;
+        lastToggleGlobalCfg = cfg;
+        const ticket = control.ticket();
+        for (const record of control.records()) {
+          if (!globalChanged && toggleSynced.get(record) === record.generation) continue;
+          void refreshToggle({ sessionId: record.id, sessionPath: record.sessionPath }, ticket, cfg);
+        }
+      } catch (error) {
+        await log(`hana-advisor-mode: 定时对账失败：${reasonOf(error)}`);
+      }
+    })();
   }, TOOL_SYNC_INTERVAL_MS);
   toolTimer.unref?.();
 

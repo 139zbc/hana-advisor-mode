@@ -58,6 +58,7 @@ const DECISION_REASON_LABELS = {
 const IMAGE_REASON_LABELS = {
   unsupported: "模型不支持图片",
   "unavailable-or-limit": "无法读取或超出限制",
+  "compacted": "图片位于最近一次压缩之前",
   "reference-only": "会话只保存图片引用",
   partial: "部分省略",
   "resource-denied": "资源读取被拒绝",

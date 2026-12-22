@@ -458,9 +458,10 @@ function renderAll() {
     dropdowns.model.set({ options: [{ value: "", label: "（先选择供应商）", placeholder: true }], value: "", disabled: true });
   } else {
     const known = list.map((model) => model.id);
-    if (!selectedModel && list.length) selectedModel = list[0].id;
-    if (selectedModel && !known.includes(selectedModel)) modelMissing = true;
     const options = list.map((model) => ({ value: model.id, label: modelLabel(model), sub: model.id, tag: model.isCurrent ? "主模型" : "" }));
+    // 未保存模型时不隐式选中首项：显式占位，避免把未保存的默认值显示成当前值、首项又点不动。
+    if (!selectedModel) options.unshift({ value: "", label: "（请选择模型）", placeholder: true });
+    if (selectedModel && !known.includes(selectedModel)) modelMissing = true;
     if (modelMissing) options.push({ value: selectedModel, label: selectedModel, sub: "不在目录中", tag: "?", placeholder: false });
     dropdowns.model.set({ value: selectedModel || "", options });
   }
@@ -505,6 +506,10 @@ function renderAll() {
   const providerUnavailable = providerWarningText(cfg.advisorProvider);
   if (providerUnavailable) {
     hints.push(providerUnavailable);
+    warn = true;
+  }
+  if (provider && !selectedModel) {
+    hints.push("尚未选择顾问模型，顾问暂时无法工作，请在下拉里选择。");
     warn = true;
   }
   if (modelMissing) {
