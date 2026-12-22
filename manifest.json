@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hana-advisor-mode",
   "name": "顾问模式",
-  "version": "0.11.2",
+  "version": "0.12.0-early.22",
   "entry": "index.js",
   "icon": "assets/icon.png",
   "minAppVersion": "1.6.69-beta",
@@ -13,12 +13,34 @@
     "app/hooks.tools-post-execute",
     "app/hooks.agent-before-start",
     "app/hooks.messages-post-assistant",
+    "app/hooks.agent-pre-step",
+    "app/hooks.review-after-tools",
+    "app/hooks.review-before-delivery",
+    "app/hooks.review-append",
+    "app/hooks.review-revise",
+    "app/input.status",
     "app/sessions.read",
     "app/sessions.manage",
     "app/session.start-turn",
-    "app/usage.read"
+    "app/usage.read",
+    "app/resources.read"
   ],
   "contributes": {
+    "ui": {
+      "inputStatus": [
+        {
+          "id": "advisor-toggle",
+          "title": "切换本会话顾问",
+          "text": "顾问：读取状态",
+          "toolName": "advisorToggle"
+        },
+        {
+          "id": "advisor-review",
+          "title": "顾问模式状态",
+          "text": "顾问待命"
+        }
+      ]
+    },
     "cards": [
       {
         "id": "advisor-card",
@@ -45,10 +67,18 @@
       "ui": { "route": "/settings.html" },
       "schema": {
         "properties": {
+          "sessionAdvisor": {
+            "type": "string",
+            "scope": "per-session",
+            "title": "本会话顾问",
+            "enum": ["inherit", "off"],
+            "default": "inherit",
+            "description": "inherit 跟随全局介入方式；off 仅关闭本会话顾问。全局关闭时不能独立开启。"
+          },
           "mode": {
             "type": "string",
             "title": "介入方式",
-            "description": "按需咨询：注册 advisor 工具，主模型在四个路口调用；定期审阅：不注册 advisor 工具（主模型看不到），由后台每满 N 次工具执行自动巡检；关闭：不注册工具、不审阅、不交审。切换后几秒内生效（定时对账），用户下一条消息提交时宿主刷新工具目录。",
+            "description": "off：不调用顾问且注销 advisor 工具；ondemand：只注册 advisor 工具，仅工具可用且已授权时主模型在四个时机主动咨询（含认为完成、准备交付前），不运行强制定期或最终审阅；periodic：不注册 advisor 工具，自动包含途中定期审阅与交付前审阅，两个阶段各自判定同步或后台路径。切换后几秒内生效。",
             "enum": ["off", "ondemand", "periodic"],
             "default": "ondemand",
             "ui": { "enumLabels": ["关闭", "按需咨询", "定期审阅"] }
@@ -68,32 +98,44 @@
           "advisorThinkingLevel": {
             "type": "string",
             "title": "思考档次",
-            "description": "不选则用模型默认；可选值取自模型目录里的 thinkingLevels。",
+            "description": "不选则用模型默认；可选值取自模型目录。",
             "default": ""
           },
           "reviewEverySteps": {
             "type": "number",
-            "title": "审阅间隔（次工具调用）",
-            "description": "每执行这么多次工具就送审一次。间隔别设太小，两三分钟的小任务收益很小。",
+            "title": "审阅间隔（次工具执行）",
+            "description": "按实际工具执行次数计数，不是 assistant steps：并行返回 N 条结果计 N 次，错误结果与重试的重新执行也计；纯文本 assistant 不计，上下文压缩不重算。重启后恢复计数；获授权的 agent-before-start 在新轮归零，否则按会话累计。定期模式同步阶段每批最多 1 审；未生效时该阶段走后台路径，意见随下一次工具结果发出。",
             "default": 10
           },
           "maxWords": {
             "type": "number",
             "title": "顾问回复上限（词）",
-            "description": "写进提示词；同时按 1 词约 2 token 保守估算请求的 maxTokens，并受所选模型公布的最大输出 token 约束。",
+            "description": "写进提示词；按 1 词约 2 token 估算 maxTokens，并受模型最大输出 token 约束。",
             "default": 300
           },
           "timeoutSec": {
             "type": "number",
             "title": "顾问超时（秒）",
-            "description": "顾问慢等于主模型慢。超时后放行。定期审阅在后台发起，不影响主模型这一步的耗时。范围 5–600 秒。",
+            "description": "超时后放行。同步阶段生效时会等待顾问（受宿主等待预算与 deadline 约束）；后台路径不增加本步耗时。范围 5–600 秒。",
             "default": 45
           },
           "contextCharBudget": {
             "type": "number",
-            "title": "送审上下文字符预算",
-            "description": "字符上限；模型目录给出 contextWindow 时还会按估算 token 扣除系统提示、输出、表头与安全余量，取两者中更小的有效预算。",
+            "title": "会话正文投影字符预算",
+            "description": "只约束会话正文投影，不含表头、当前关注点和系统提示，完整输入可超过此字符数。模型给出 contextWindow 时，另受扣除系统提示、输出、表头和关注点后的估算 token 预算约束。",
             "default": 60000
+          },
+          "turnTokenBudget": {
+            "type": "number",
+            "title": "单轮 token 软预算",
+            "description": "单轮顾问 token 软预算（与会话总预算、货币成本分开）：达到或超过只告警，不跳过审阅（含按需咨询）。有调用未返回 usage 时标为用量未知，不当 0 或通过。0 禁用。范围 0–10000000，默认 100000。",
+            "default": 100000
+          },
+          "sessionTokenBudget": {
+            "type": "number",
+            "title": "会话 token 软预算",
+            "description": "同一会话累计顾问 token 的软预算：达到或超过只告警，不跳过审阅；有调用未返回 usage 时标为用量未知。0 禁用。范围 0–100000000，默认 1000000。",
+            "default": 1000000
           },
           "toolResultMaxChars": {
             "type": "number",
@@ -103,19 +145,13 @@
           "keepRecentMessages": {
             "type": "number",
             "title": "保留最近消息条数",
-            "description": "最近这么多条尽量保留；当前有效用户请求与补充、最新记录与最新待审答复始终受保护，必要的第一条用户消息作为背景另留份。",
+            "description": "最近这么多条尽量保留；当前有效用户请求与补充、最新记录与最新待审答复始终受保护，必要时另留第一条用户消息作背景。",
             "default": 40
           },
           "debug": {
             "type": "boolean",
             "title": "调试日志",
-            "description": "每次工具结果执行后记一行：工具名、是否追加了顾问建议。",
-            "default": false
-          },
-          "deliveryReview": {
-            "type": "boolean",
-            "title": "交付前审阅",
-            "description": "主模型给出最终答复（没有工具调用的消息）时，后台请顾问对照用户原始需求与后续更正审阅一次；有实质意见就以顾问消息发回会话，由主模型修正或说明。每个用户请求最多 2 次有效审阅（首次 + 有新的实质工具步骤的修订复审），同一对象技术失败最多一次有界重试。需要 app/hooks.messages-post-assistant、app/sessions.manage、app/session.start-turn 三项授权；介入方式为「关闭」时不生效。",
+            "description": "记录工具计数与审阅状态，供排查问题。",
             "default": false
           }
         }

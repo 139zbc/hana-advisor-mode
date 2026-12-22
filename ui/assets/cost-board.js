@@ -17,6 +17,40 @@ const OUTCOME_LABELS = {
   provider_error: "提供方错误",
   unknown: "未知结局",
   error: "失败",
+  skipped_duplicate: "重复跳过",
+  retry_exhausted: "重试已达上限",
+  not_triggered: "未触发",
+};
+const LAST_STATUS_LABELS = { completed: "已完成", incomplete: "未完成", cancelled: "已取消", skipped: "已跳过" };
+// 送审结论与模型结果分开展示；旧记录缺值显示「历史未记录」。
+const DECISION_LABELS = {
+  approved: "已签发通过回执",
+  revision_requested: "已请求修订",
+  incomplete: "未确认（覆盖或证据不足）",
+  failed: "未确认（审阅失败）",
+  skipped: "未确认（未送审）",
+  cancelled: "未确认（已取消）",
+};
+const DECISION_REASON_LABELS = {
+  explicit_no_concerns: "顾问明确返回无意见",
+  advisor_advice: "顾问提出实质建议",
+  silent_but_not_exact: "顾问静默但不是精确的 NO_CONCERNS",
+  advisor_truncated: "顾问回复被输出上限截断",
+  final_answer_incomplete: "待审终稿未完整送审",
+  request_incomplete: "当前用户请求未完整送审",
+  request_unverified: "当前用户请求完整性未核实",
+  evidence_incomplete: "图片或附件证据不足",
+  coverage_unknown: "无法确认送审覆盖范围",
+  model_not_completed: "顾问模型未正常完成",
+  model_not_started: "顾问模型未真正发起",
+  execution_not_current: "本次执行身份已失效",
+  unchanged_after_revision: "要求修订后原样返回",
+  duplicate_answer: "同一答复已处理过",
+  policy_skipped: "策略跳过，未调用顾问",
+  review_failed: "顾问调用失败",
+  review_cancelled: "顾问调用已取消",
+  max_rounds: "已达到修订轮次上限",
+  insufficient_budget: "剩余预算不足最低调用预算",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -95,7 +129,7 @@ function showStatus(text) {
 
 function summarizeOutcomes(attempts) {
   const byOutcome = attempts?.byOutcome && typeof attempts.byOutcome === "object" ? attempts.byOutcome : {};
-  const result = { total: 0, returned: 0, silent: 0, truncated: 0, timedOut: 0, failed: 0, cancelled: 0 };
+  const result = { total: 0, returned: 0, silent: 0, truncated: 0, timedOut: 0, failed: 0, cancelled: 0, skipped: 0 };
   for (const [key, value] of Object.entries(byOutcome)) {
     const count = typeof value === "number" && value > 0 ? Math.round(value) : 0;
     if (!count) continue;
@@ -104,6 +138,7 @@ function summarizeOutcomes(attempts) {
     else if (key === "truncated") result.truncated += count;
     else if (key === "timed_out") result.timedOut += count;
     else if (key === "cancelled" || key === "steered") result.cancelled += count;
+    else if (key === "skipped_duplicate" || key === "retry_exhausted" || key === "not_triggered") result.skipped += count;
     else result.failed += count;
   }
   result.total = typeof attempts?.total === "number" && attempts.total > 0 ? Math.round(attempts.total) : 0;
@@ -139,6 +174,32 @@ function part(label, value, extraClass) {
   const node = el("div", `part${extraClass ? ` ${extraClass}` : ""}`);
   node.append(el("div", "part-label", label), el("div", "part-value", value));
   return node;
+}
+
+function formatLastResults(lastResults) {
+  if (!lastResults || typeof lastResults !== "object") return "";
+  const label = (kind) => {
+    const item = lastResults[kind];
+    if (!item || typeof item.outcome !== "string") return "—";
+    const status = LAST_STATUS_LABELS[item.status] || item.status || "未知";
+    const outcome = OUTCOME_LABELS[item.outcome] || item.outcome;
+    const detail = item.error || (item.status === "skipped" ? item.reason : null);
+    return `${status}·${outcome}${detail ? `（${String(detail).slice(0, 60)}）` : ""}`;
+  };
+  return `最近结构化结果：定期 ${label("review")}｜交付 ${label("delivery")}｜咨询 ${label("consult")}`;
+}
+
+/** 送审结论一行：与模型结果分开展示；旧记录缺值显示「历史未记录」。 */
+function formatDecisions(lastResults) {
+  if (!lastResults || typeof lastResults !== "object") return "";
+  const label = (kind) => {
+    const item = lastResults[kind];
+    if (!item || typeof item.decisionStatus !== "string" || !item.decisionStatus) return "历史未记录";
+    const head = DECISION_LABELS[item.decisionStatus] || item.decisionStatus;
+    const detail = item.decisionReason ? DECISION_REASON_LABELS[item.decisionReason] || item.decisionReason : "";
+    return `${head}${detail ? `（${detail}）` : ""}`;
+  };
+  return `送审结论：定期 ${label("review")}｜交付 ${label("delivery")}｜咨询 ${label("consult")}`;
 }
 
 function renderSessions(snapshot) {
@@ -210,6 +271,10 @@ function renderSessions(snapshot) {
     } else if (l.error) {
       box.append(el("div", "session-unavailable", `账本：${l.error}`));
     }
+    const lastLine = formatLastResults(row.lastResults);
+    if (lastLine) box.append(el("div", "session-unavailable", lastLine));
+    const decisionLine = formatDecisions(row.lastResults);
+    if (decisionLine) box.append(el("div", "session-unavailable", decisionLine));
     container.append(box);
   }
   $("sessions-section").hidden = false;
@@ -270,6 +335,7 @@ function render(snapshot) {
   if (outcomes.timedOut) outcomeBits.push(`超时 ${tokens(outcomes.timedOut)}`);
   if (outcomes.failed) outcomeBits.push(`失败 ${tokens(outcomes.failed)}`);
   if (outcomes.cancelled) outcomeBits.push(`取消/打断 ${tokens(outcomes.cancelled)}`);
+  if (outcomes.skipped) outcomeBits.push(`策略跳过 ${tokens(outcomes.skipped)}`);
   $("tile-calls-sub").textContent = `${outcomeBits.join(" · ")} · 今日已返回 ${tokens(today?.calls)} 次`;
   $("tile-tokens").textContent = tokens(total.totalTokens);
   const unknownPart = Number(total.unknownUsageCalls) > 0 ? ` · 用量未知 ${Number(total.unknownUsageCalls)} 次` : "";

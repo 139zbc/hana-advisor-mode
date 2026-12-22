@@ -4,14 +4,167 @@ const $ = (id) => document.getElementById(id);
 
 const LEVEL_LABELS = { off: "关闭思考", minimal: "极简", low: "低", medium: "中", high: "高", xhigh: "超高" };
 const MODE_HINTS = {
-  off: "不注册 advisor 工具、不审阅、不交付前审阅。",
-  ondemand: "注册 advisor 工具，主模型在四个路口主动问诊（动手前 / 排障受阻 / 换路线前 / 交付前）。",
-  periodic: "不注册 advisor 工具（主模型看不到），由后台每满 N 次工具调用自动巡检一次。",
+  off: "关闭所有顾问调用。",
+  ondemand: "主模型在动手前、受阻、换路线或交付前咨询；需工具可用且已授权。",
+  periodic: "按工具次数巡检，并在交付前审阅；不提供主动咨询工具。",
 };
-const NUMERIC_KEYS = ["timeoutSec", "reviewEverySteps", "maxWords", "contextCharBudget", "toolResultMaxChars", "keepRecentMessages"];
+
+const SYNC_UNCONFIRMED_TEXT = "已注册但授权未确认，暂不启用后台补审以免重复，本次可能未经审阅；后续事件会重新探测，可检查应用权限或切换介入方式。";
+const SYNC_UNKNOWN_TEXT = "同步状态未知：无法保证本次已审阅，暂不启用后台补审以免重复；后续事件会重新探测，可检查应用权限或切换介入方式。";
+const PHASE_LABELS = { review: "途中定期审阅", delivery: "交付前审阅" };
+const PHASE_STATUS_LABELS = { off: "关闭", active: "同步生效", fallback: "同步未生效", unconfirmed: "授权未确认" };
+
+function syncRegistrationLabel(runtime) {
+  if (runtime?.syncHooksRegistered === true) return "已注册";
+  if (runtime?.syncHooksRegistered === false) return "注册不可用";
+  return "注册状态未知";
+}
+
+/** 同步通道：原生（Hana 1.6.75+）或旧热补丁通道。 */
+function syncChannelLabel(runtime) {
+  if (runtime?.syncChannel === "native") return "宿主原生审阅通道（agent/review-*）";
+  if (runtime?.syncChannel === "legacy") return "旧同步通道（agent/pre-request、agent/before-delivery）";
+  return "未注册任何同步审阅通道";
+}
+
+/** 交付前修订轮次上限：原生通道用注册选项 maxRevisions（宿主上限 2），旧通道 3。 */
+function hostRoundText(runtime) {
+  if (runtime?.syncChannel === "native") {
+    const limit = runtime?.syncOptions && typeof runtime.syncOptions.maxRevisions === "number" ? runtime.syncOptions.maxRevisions : 2;
+    return `原生通道宿主最多 ${limit} 轮`;
+  }
+  return "宿主最多 3 轮";
+}
+
+function syncAuthorizationLabel(runtime) {
+  if (runtime?.syncAuthorized === true) return "已授权";
+  if (runtime?.syncAuthorized === false) return "未授权";
+  const raw = typeof runtime?.syncAuthorization === "string" ? runtime.syncAuthorization : "";
+  return raw && raw !== "unknown" ? `未确认（${raw}）` : "未确认";
+}
+
+/** 两个阶段都同步生效才算整体生效；没有分阶段状态时退回整体 syncStatus。 */
+function syncIsActive(runtime) {
+  if (runtime?.syncPhases && typeof runtime.syncPhases === "object") {
+    return runtime.syncPhases.review?.status === "active" && runtime.syncPhases.delivery?.status === "active";
+  }
+  return runtime?.syncStatus === "active" && runtime.syncHooksRegistered === true && runtime.syncAuthorized === true;
+}
+
+/** 阶段原因：已知 reason 代码用前端短映射；只有未知代码才退回 runtime 的 reasonText。 */
+function phaseReasonLabel(phaseName, phase) {
+  switch (phase?.reason) {
+    case "post-execute-unavailable":
+      return "缺少 tools/post-execute 钩子：同步计数与后台计数共用它，途中审阅不可用；检查权限后重载App";
+    case "post-execute-not-authorized":
+      return "未获 app/hooks.tools-post-execute 授权：同步与后台途中审阅都不可用；检查权限后重载App";
+    case "post-execute-unconfirmed":
+      return "app/hooks.tools-post-execute 授权未确认：暂不注册途中审阅；后台是否可用取决于实际授权；检查权限后重载App";
+    case "delivery-not-registered":
+      return phaseName === "review"
+        ? "原生交付前审阅未注册，途中审阅改试后台路径（依赖 tools/post-execute 可用且已授权）"
+        : "原生交付前审阅未注册，最终答复改试后台交付审阅（依赖 messages/post-assistant 可用）";
+    case "hooks-not-registered":
+      return phaseName === "delivery" ? "同步钩子未注册，最终答复改试后台交付审阅（依赖 messages/post-assistant 可用）" : "同步钩子未注册，途中审阅改试后台路径（依赖 tools/post-execute 可用且已授权）";
+    case "not-authorized":
+      return phaseName === "delivery" ? "同步钩子未授权，最终答复改试后台交付审阅（依赖 messages/post-assistant 可用）" : "同步钩子未授权，途中审阅改试后台路径（依赖 tools/post-execute 可用且已授权）";
+    case "capability-unconfirmed":
+      return SYNC_UNCONFIRMED_TEXT;
+    case "no-sync-phase":
+      return "当前没有可由同步通道接管的阶段";
+    default:
+      return typeof phase?.reasonText === "string" && phase.reasonText ? phase.reasonText : "原因未知，见同步通道、注册与授权状态";
+  }
+}
+
+/** 一个阶段的展示行：阶段各自判定，不能把一个阶段退后台说成全部后台。 */
+function syncPhaseText(phaseName, runtime) {
+  const label = PHASE_LABELS[phaseName] || phaseName;
+  const phase = runtime?.syncPhases?.[phaseName];
+  if (!phase || typeof phase !== "object" || typeof phase.status !== "string") return `${label}：状态未知`;
+  if (phase.status === "off") return `${label}：关闭`;
+  if (phase.status === "active") {
+    if (phaseName === "review") return `${label}：同步生效（到点等待，每批最多 1 审）`;
+    return `${label}：同步生效（最终答复前审阅并同次修订，${hostRoundText(runtime)}）`;
+  }
+  const status = PHASE_STATUS_LABELS[phase.status] || "状态未知";
+  return `${label}：${status}（${phaseReasonLabel(phaseName, phase)}）`;
+}
+
+/** runtime 只用于展示，不写回 config，也不包含在任何 POST patch 中。 */
+function syncRuntimeText(cfg, runtime) {
+  if (cfg.mode === "off") return "顾问已关闭。";
+  if (cfg.mode !== "periodic") return "按需咨询，不自动巡检或交付审阅。";
+  const independent = `同步通道：${syncChannelLabel(runtime)}；注册：${syncRegistrationLabel(runtime)}；授权：${syncAuthorizationLabel(runtime)}。`;
+  if (!runtime || typeof runtime !== "object") return `${independent}${SYNC_UNKNOWN_TEXT}。`;
+  if (!runtime.syncPhases || typeof runtime.syncPhases !== "object") return `${independent}${SYNC_UNKNOWN_TEXT}。`;
+  return `${independent}${syncPhaseText("review", runtime)}；${syncPhaseText("delivery", runtime)}。`;
+}
+
+function modeReviewPathText(cfg, runtime) {
+  if (cfg.mode === "periodic") return "同步或后台路径按阶段判定。";
+  return "";
+}
+
+/** 本次预算来源：原生 deadline / 宿主声明策略 / 估算。 */
+function budgetSourceText(runtime) {
+  switch (runtime?.budgetSource) {
+    case "native-deadline": return "原生 deadline";
+    case "host-declared": return "宿主声明策略";
+    case "env-estimate": return "环境变量估算";
+    case "default-estimate": return "默认估算";
+    default: return null;
+  }
+}
+
+/** 本次宿主策略：只在实收声明后展示；原生通道改展注册选项与 deadline 预算。 */
+function hostPolicyText(runtime) {
+  const policy = runtime?.hostPolicy;
+  if (!policy || typeof policy !== "object" || policy.declared !== true) {
+    if (runtime?.syncChannel === "native") {
+      const options = runtime.syncOptions;
+      const rev = options && typeof options.maxRevisions === "number" ? options.maxRevisions : 2;
+      const timeout = options && typeof options.timeoutMs === "number" ? Math.round(options.timeoutMs / 1000) : 180;
+      const source = budgetSourceText(runtime);
+      return `原生通道：宿主按 deadlineMs 给剩余预算，等待上限 ${timeout} 秒、最多 ${rev} 次修订${source ? `；预算来源：${source}` : ""}。`;
+    }
+    return "宿主策略未声明（按估算预算运行）。";
+  }
+  if (policy.valid !== true) return `宿主声明无效，按未声明处理（${policy.error || "取值非法"}）。`;
+  const seconds = typeof policy.timeoutMs === "number" ? Math.round(policy.timeoutMs / 1000) : "?";
+  return `宿主策略：协议 ${policy.protocol} · ${policy.quality === "audit" ? "审计" : "标准"} · 等待上限 ${seconds} 秒 · 最多 ${policy.maxRevisions} 次修订。`;
+}
+
+/** 宿主策略只在定期模式附在运行状态后；其他模式仅保留已声明但无效的异常提示。 */
+function shouldShowHostPolicy(cfg, runtime) {
+  if (cfg.mode === "periodic") return true;
+  const policy = runtime?.hostPolicy;
+  return Boolean(policy && typeof policy === "object" && policy.declared === true && policy.valid !== true);
+}
+
+function updateModeHint(cfg, runtime = state?.runtime) {
+  if (stateUnconfirmed) {
+    $("mode-hint").textContent = "状态未确认：显示最后确认的设置，请稍后重新打开设置页核实。";
+    const runtimeNode = $("runtime-status");
+    if (runtimeNode) runtimeNode.textContent = "状态未确认，无法确认当前运行方式。";
+    return;
+  }
+  const base = MODE_HINTS[cfg.mode] || "";
+  const path = modeReviewPathText(cfg, runtime);
+  $("mode-hint").textContent = [base, path].filter(Boolean).join(" ");
+  const runtimeNode = $("runtime-status");
+  if (runtimeNode) {
+    runtimeNode.textContent = [syncRuntimeText(cfg, runtime), shouldShowHostPolicy(cfg, runtime) ? hostPolicyText(runtime) : ""]
+      .filter(Boolean)
+      .join(" ");
+  }
+}
+const NUMERIC_KEYS = ["timeoutSec", "reviewEverySteps", "maxWords", "contextCharBudget", "toolResultMaxChars", "keepRecentMessages", "turnTokenBudget", "sessionTokenBudget"];
 const CHEVRON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
 let state = null;
+let confirmedState = null;
+let stateUnconfirmed = false;
 let pendingPatch = null;
 let saving = false;
 let toastTimer = 0;
@@ -238,6 +391,42 @@ function createDropdown(host, onChange) {
   return api;
 }
 
+/** 宿主 1.6.73 的 App provider 约束；只用于 provider，不校验模型 id（模型 id 允许 "/" 等字符）。 */
+const PROVIDER_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+
+function providerUnavailableReason(provider) {
+  if (typeof provider !== "string" || provider === "") return "";
+  if (provider.length > 128) return `长度 ${provider.length} 超过 128 个字符`;
+  if (!PROVIDER_PATTERN.test(provider)) return "含有宿主不接受的字符";
+  return "";
+}
+
+function providerOption(provider) {
+  const reason = providerUnavailableReason(provider);
+  if (!reason) return { value: provider, label: provider };
+  return { value: provider, label: provider, sub: `不可用：${reason}`, tag: "不可用" };
+}
+
+function providerChoices(models, selectedProvider) {
+  const providers = [...new Set(models.map((model) => model.provider))];
+  if (selectedProvider && !providers.includes(selectedProvider)) providers.push(selectedProvider);
+  const selectedListed = Boolean(selectedProvider) && providers.includes(selectedProvider);
+  return {
+    providers,
+    value: selectedListed ? selectedProvider : "",
+    options: [
+      ...(selectedListed ? [] : [{ value: "", label: "（请选择供应商）", placeholder: true }]),
+      ...providers.map(providerOption),
+    ],
+  };
+}
+
+function providerWarningText(provider) {
+  const reason = providerUnavailableReason(provider);
+  if (!reason) return "";
+  return `已保存的 Provider「${provider}」不可用：${reason}。宿主只接受 1–128 位 ASCII 字母、数字、下划线、点、冒号或连字符；请在下拉里换用合法标识（可用 /advisor_models 查看），当前值会保留，不会自动改写或换供应商。`;
+}
+
 /** 按 state.config 重画三个下拉与数值输入（不重建整个 DOM）。 */
 function renderAll() {
   const cfg = state.config;
@@ -250,21 +439,14 @@ function renderAll() {
       { value: "periodic", label: "定期审阅" },
     ],
   });
-  $("mode-hint").textContent = MODE_HINTS[cfg.mode] || "";
+  updateModeHint(cfg, state.runtime);
 
   // 供应商
-  const providers = [...new Set(state.models.map((model) => model.provider))];
-  if (cfg.advisorProvider && !providers.includes(cfg.advisorProvider)) providers.push(cfg.advisorProvider);
-  if (!providers.length) {
+  const providerView = providerChoices(state.models, cfg.advisorProvider);
+  if (!providerView.providers.length) {
     dropdowns.provider.set({ options: [{ value: "", label: "（目录为空）", placeholder: true }], value: "", disabled: true });
   } else {
-    dropdowns.provider.set({
-      value: providers.includes(cfg.advisorProvider) ? cfg.advisorProvider : "",
-      options: [
-        ...(providers.includes(cfg.advisorProvider) ? [] : [{ value: "", label: "（请选择供应商）", placeholder: true }]),
-        ...providers.map((provider) => ({ value: provider, label: provider })),
-      ],
-    });
+    dropdowns.provider.set({ value: providerView.value, options: providerView.options });
   }
   const provider = dropdowns.provider.value();
 
@@ -309,16 +491,20 @@ function renderAll() {
     if (document.activeElement !== input) input.value = String(cfg[key]);
   }
   $("debug").checked = cfg.debug === true;
-  $("deliveryReview").checked = cfg.deliveryReview === true;
 
   // 提示
   const hints = [];
   let warn = false;
   if (state.modelsError) {
-    hints.push(`读取模型目录失败：${state.modelsError}。需要 设置 → 安全 → 应用能力 里的 app/models.infer。`);
+    hints.push(`读取模型目录失败：${state.modelsError}。需在 设置 → 安全 → 应用能力 允许 app/models.infer。`);
     warn = true;
   } else if (!state.models.length) {
-    hints.push("模型目录是空的。先在模型设置里配置供应商。");
+    hints.push("模型目录为空，请先在模型设置里配置供应商。");
+    warn = true;
+  }
+  const providerUnavailable = providerWarningText(cfg.advisorProvider);
+  if (providerUnavailable) {
+    hints.push(providerUnavailable);
     warn = true;
   }
   if (modelMissing) {
@@ -357,12 +543,26 @@ async function drain() {
     setStatus("保存中…");
     try {
       const next = await request("POST", patch);
-      state = { ...state, ...next, config: next.config };
+      // runtime 只保存在 state.runtime 供展示，不写进 config，也不随设置 POST 提交。
+      confirmedState = { ...state, ...next, config: { ...next.config }, runtime: next.runtime ?? state.runtime };
+      stateUnconfirmed = false;
+      state = { ...confirmedState, config: { ...confirmedState.config, ...pendingPatch } };
       renderAll();
       setStatus(`已保存 ${clock()}`, "ok");
       showToast("已自动保存");
     } catch (error) {
-      const message = `保存失败：${error instanceof Error ? error.message : String(error)}`;
+      let message = `保存失败：${error instanceof Error ? error.message : String(error)}`;
+      try {
+        const next = await request("GET");
+        confirmedState = { ...state, ...next, config: { ...next.config }, runtime: next.runtime };
+        stateUnconfirmed = false;
+        message += "；已回读当前设置";
+      } catch {
+        stateUnconfirmed = true;
+        message += "；状态未确认，已撤回至最后确认的设置";
+      }
+      state = { ...confirmedState, config: { ...confirmedState.config, ...pendingPatch } };
+      renderAll();
       setStatus(message, "err");
       showToast(message, "err");
     }
@@ -394,7 +594,7 @@ function onModelChange(id) {
 function bind() {
   createDropdown($("mode"), (mode) => {
     state.config = { ...state.config, mode };
-    $("mode-hint").textContent = MODE_HINTS[mode] || "";
+    updateModeHint(state.config, state.runtime);
     renderAll();
     queueSave({ mode });
   });
@@ -417,7 +617,6 @@ function bind() {
     });
   }
   $("debug").addEventListener("change", () => queueSave({ debug: $("debug").checked }));
-  $("deliveryReview").addEventListener("change", () => queueSave({ deliveryReview: $("deliveryReview").checked }));
 }
 
 const THEME_STYLE_ATTR = "data-hana-theme-style";
@@ -496,6 +695,8 @@ async function main() {
 
   try {
     state = await request("GET");
+    confirmedState = { ...state, config: { ...state.config } };
+    stateUnconfirmed = false;
   } catch (error) {
     $("fatal").hidden = false;
     $("fatal").textContent = `读取设置失败：${error instanceof Error ? error.message : String(error)}。确认应用已加载后重新打开设置页。`;

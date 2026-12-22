@@ -57,6 +57,8 @@ export const APP_HOOK_WORDS = Object.freeze([
     "provider/before-headers",
     "messages/post-message",
     "session/input",
+    "agent/review-after-tools",
+    "agent/review-before-delivery",
 ]);
 /**
  * One permission-ledger capability per hook word. Subject is always
@@ -74,7 +76,19 @@ export const APP_HOOK_CAPABILITIES = Object.freeze({
     "session/input": "app/hooks.session-input",
     "provider/before-headers": "app/hooks.provider-before-headers",
     "messages/post-message": "app/hooks.messages-post-message",
+    "agent/review-after-tools": "app/hooks.review-after-tools",
+    "agent/review-before-delivery": "app/hooks.review-before-delivery",
 });
+/**
+ * Write consent for the native review channel: `append` and `revise` both need
+ * this word, and `revise` additionally needs the revise word below. These are
+ * NOT the hook words' read grants (`app/hooks.review-after-tools` /
+ * `app/hooks.review-before-delivery`); a review can only be read when the
+ * phase's read grant is present, and only written when the write grants are.
+ */
+export const APP_HOOK_REVIEW_APPEND_CAPABILITY = "app/hooks.review-append";
+/** Additional write consent for `revise` on `agent/review-before-delivery`. */
+export const APP_HOOK_REVIEW_REVISE_CAPABILITY = "app/hooks.review-revise";
 /** Read-only lifecycle observation is a separate, default-deny permission. */
 export const APP_HOOK_OBSERVE_CAPABILITY = "app/hooks.observe";
 /** Separate consent for exposing or replacing inline images on session/input. */
@@ -90,6 +104,8 @@ export const APP_HOOK_EVENTS = Object.freeze([
 /** `APP_HOOK_CAPABILITIES`'s values, in `APP_HOOK_WORDS` order — the set a route's whitelist can spread in. */
 export const APP_HOOK_CAPABILITY_WORDS = Object.freeze([
     ...APP_HOOK_WORDS.map((word) => APP_HOOK_CAPABILITIES[word]),
+    APP_HOOK_REVIEW_APPEND_CAPABILITY,
+    APP_HOOK_REVIEW_REVISE_CAPABILITY,
     APP_HOOK_OBSERVE_CAPABILITY,
     APP_HOOK_SESSION_INPUT_IMAGES_CAPABILITY,
 ]);

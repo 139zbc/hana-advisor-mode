@@ -3,7 +3,7 @@
  * by `node scripts/sync-app-sdk.mjs`. Do not edit by hand; edit the source
  * and re-run the sync script instead.
  */
-import type { HanaPluginContextV2, HanaPluginConfigV2, HanaPluginStorageScopeV2, HanaPluginToolsV2, HanaPluginCommandsV2, HanaPluginBusV2, HanaPluginLoggerV2, HanaPluginInputBannerV2, HanaPluginAppEventsV2, HanaPluginRoutesV2, V2AppResources, AppHookEvent, AppHookWord, HanaPluginHookListenerV2, HanaPluginHookAdjudicatorV2 } from "./context.js";
+import type { HanaPluginContextV2, HanaPluginConfigV2, HanaPluginStorageScopeV2, HanaPluginToolsV2, HanaPluginCommandsV2, HanaPluginBusV2, HanaPluginLoggerV2, HanaPluginInputBannerV2, HanaPluginAppEventsV2, HanaPluginRoutesV2, V2AppResources, AppHookEvent, AppHookWord, HanaPluginHookListenerV2, HanaPluginHookAdjudicatorV2, HanaPluginHookReviewOptionsV2 } from "./context.js";
 import type { AppRegistration, AppResourceWatchRegistration } from "./registration.js";
 type AsyncOperation<F> = F extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never;
 type AsyncOperations<T> = {
@@ -53,7 +53,7 @@ export interface AppEntryContext extends Omit<HanaPluginContextV2, "config" | "s
     };
     readonly hooks: {
         readonly on: <E extends AppHookEvent>(event: E, listener: HanaPluginHookListenerV2<E>) => AppRegistration;
-        readonly onDecision: <W extends AppHookWord>(word: W, adjudicator: HanaPluginHookAdjudicatorV2<W>) => AppRegistration;
+        readonly onDecision: <W extends AppHookWord>(word: W, adjudicator: HanaPluginHookAdjudicatorV2<W>, options?: HanaPluginHookReviewOptionsV2) => AppRegistration;
     };
     readonly diagnostics: {
         readonly register: RegistrationOperation<HanaPluginContextV2["diagnostics"]["register"]>;

@@ -23,6 +23,7 @@
           <div id="mode" class="dropdown" aria-labelledby="mode-label"></div>
         </div>
         <p id="mode-hint" class="hint"></p>
+        <p id="runtime-status" class="hint" role="status" aria-live="polite" aria-atomic="true"></p>
       </section>
 
       <section class="section">
@@ -52,7 +53,7 @@
             <input id="timeoutSec" type="number" inputmode="numeric" min="5" max="600" step="5">
           </label>
           <label class="field">
-            <span class="label">审阅间隔（次工具调用）</span>
+            <span class="label">审阅间隔（次工具执行）</span>
             <input id="reviewEverySteps" type="number" inputmode="numeric" min="1" max="500" step="1">
           </label>
           <label class="field">
@@ -60,7 +61,7 @@
             <input id="maxWords" type="number" inputmode="numeric" min="50" max="2000" step="10">
           </label>
           <label class="field">
-            <span class="label">送审上下文字符预算</span>
+            <span class="label">会话正文投影字符预算</span>
             <input id="contextCharBudget" type="number" inputmode="numeric" min="2000" max="400000" step="1000">
           </label>
           <label class="field">
@@ -72,23 +73,28 @@
             <input id="keepRecentMessages" type="number" inputmode="numeric" min="5" max="500" step="5">
           </label>
         </div>
-        <p class="hint">超时范围 5–600 秒；超时后放行，主循环继续。定期审阅在后台发起，不占主模型这一步的耗时。</p>
+        <p class="hint">字符预算只约束会话正文投影，表头和当前关注点另计；完整顾问输入可超过该字符数。模型给出上下文窗口时，另按估算 token 扣除系统提示、输出、表头和关注点。</p>
+        <div class="grid grid-2">
+          <label class="field">
+            <span class="label">单轮 token 软预算（0 禁用）</span>
+            <input id="turnTokenBudget" type="number" inputmode="numeric" min="0" max="10000000" step="1000">
+          </label>
+          <label class="field">
+            <span class="label">会话 token 软预算（0 禁用）</span>
+            <input id="sessionTokenBudget" type="number" inputmode="numeric" min="0" max="100000000" step="10000">
+          </label>
+        </div>
+        <p class="hint">token 软预算只告警、不跳过审阅（含按需咨询），与货币成本分开计量；0 禁用。有调用未返回 usage 时标为用量未知，不当 0 或通过。</p>
+        <p class="hint">审阅按实际工具执行次数计数，不是 assistant steps：并行返回 N 条结果计 N 次，错误结果与重试的重新执行也计；纯文本 assistant 不计，上下文压缩不重算。同步阶段每批最多 1 审。</p>
+        <p class="hint">超时范围 5–600 秒；超时后放行，主循环继续。两个阶段各自判定同步或后台路径，实际状态见上方运行状态。</p>
       </section>
 
       <section class="section">
-        <h2>开关</h2>
-        <label class="check">
-          <input id="deliveryReview" type="checkbox">
-          <span>
-            <span class="check-title">交付前审阅</span>
-            <span class="check-sub">主模型给出最终答复时后台请顾问审一遍；有意见就以顾问消息发回会话。介入方式「关闭」时不生效。</span>
-          </span>
-        </label>
         <label class="check">
           <input id="debug" type="checkbox">
           <span>
             <span class="check-title">调试日志</span>
-            <span class="check-sub">每次工具结果后记一行：工具名、是否追加了建议。</span>
+            <span class="check-sub">记录工具计数与审阅状态，供排查问题。</span>
           </span>
         </label>
       </section>

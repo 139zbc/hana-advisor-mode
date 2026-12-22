@@ -115,7 +115,7 @@ export { APP_MCP_PROVIDE_CAPABILITY, APP_MCP_READ_CAPABILITY, APP_MCP_MANAGE_CAP
 export type { AppMcpCapability } from "../app-mcp-capabilities.js";
 export { APP_TOOLS_READ_CAPABILITY, APP_COMMANDS_READ_CAPABILITY, APP_CATALOG_CAPABILITY_WORDS, } from "../app-catalog-capabilities.js";
 export type { AppCatalogCapability } from "../app-catalog-capabilities.js";
-export { APP_HOOK_CAPABILITIES, APP_HOOK_CAPABILITY_WORDS, APP_HOOK_WORDS, isAppHookWord, } from "../app-hook-capabilities.js";
+export { APP_HOOK_CAPABILITIES, APP_HOOK_CAPABILITY_WORDS, APP_HOOK_WORDS, APP_HOOK_REVIEW_APPEND_CAPABILITY, APP_HOOK_REVIEW_REVISE_CAPABILITY, isAppHookWord, } from "../app-hook-capabilities.js";
 export { APP_MEDIA_GENERATE_CAPABILITY, APP_MEDIA_PROVIDE_CAPABILITY, APP_MEDIA_TASKS_MANAGE_CAPABILITY, APP_MEDIA_TASKS_READ_ALL_CAPABILITY, APP_MEDIA_TASKS_MANAGE_ALL_CAPABILITY, APP_PROVIDER_MODELS_MANAGE_CAPABILITY, APP_MEDIA_CAPABILITY_WORDS, APP_MEDIA_GENERATE_BUS_VERBS, APP_MEDIA_PROVIDERS_BUS_VERB, APP_MEDIA_BUS_VERBS, } from "../app-media-capabilities.js";
 export type { AppMediaCapability } from "../app-media-capabilities.js";
 export type { AppMediaTaskV2, AppMediaTaskScopeV2, AppMediaTaskFilterV2, AppMediaAdapterV2, AppMediaModelCapabilityV2, AppMediaModelV2, AppMediaGuideV2, AppSessionAudioTranscriptionRequestV2, AppLocalAudioTranscriptionRequestV2, AppTranscribeAudioRequestV2, AppReadyAudioTranscriptionV2, AppFailedAudioTranscriptionV2, AppTranscribeAudioResultV2, AppMediaProviderModelV2, AppMediaProviderV2, AppMediaProviderSelectionV2, AppSpeechRecognitionProvidersResultV2, HanaPluginMediaTasksV2, AppMediaBulkCleanupFailureV2, } from "./media.js";

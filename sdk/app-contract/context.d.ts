@@ -611,6 +611,75 @@ export interface HanaPluginHookDecisionMapV2 {
         invocation: HanaPluginHookProviderBeforeHeadersInvocationV2;
         decision: HanaPluginHookProviderBeforeHeadersDecisionV2 | undefined;
     };
+    "agent/review-after-tools": {
+        invocation: HanaPluginHookReviewAfterToolsInvocationV2;
+        decision: HanaPluginHookReviewAfterToolsDecisionV2 | undefined;
+    };
+    "agent/review-before-delivery": {
+        invocation: HanaPluginHookReviewBeforeDeliveryInvocationV2;
+        decision: HanaPluginHookReviewBeforeDeliveryDecisionV2 | undefined;
+    };
+}
+/** A tool result as the native review channel projects it (text only, no details). */
+export interface HanaPluginHookReviewToolResultV2 {
+    readonly toolCallId: string;
+    readonly toolName: string;
+    readonly text: string;
+    readonly isError: boolean;
+}
+/**
+ * The two native review words only run for the host's foreground conversation.
+ * `deadlineMs` is an absolute Unix timestamp; `signal` aborts on stop, revoke,
+ * dispose or timeout. `agent/review-after-tools` reads tool results only;
+ * `agent/review-before-delivery` reads the complete candidate answer.
+ * The host flattens the word-specific payload next to the shared fields
+ * (`{ toolResults, sessionId, ... }` / `{ answer, sessionId, ... }`); there is
+ * no `input` wrapper in 1.6.75.
+ */
+export interface HanaPluginHookReviewBaseInvocationV2 {
+    readonly sessionId: string;
+    readonly sessionPath: string;
+    readonly runId: string;
+    readonly reviewId: string;
+    /** 0-based count of accepted revisions in this run. */
+    readonly revision: number;
+    /** Unix milliseconds. */
+    readonly deadlineMs: number;
+    readonly signal: AbortSignal;
+}
+export interface HanaPluginHookReviewAfterToolsInvocationV2 extends HanaPluginHookReviewBaseInvocationV2 {
+    readonly toolResults: readonly HanaPluginHookReviewToolResultV2[];
+}
+export interface HanaPluginHookReviewBeforeDeliveryInvocationV2 extends HanaPluginHookReviewBaseInvocationV2 {
+    readonly answer: string;
+}
+export type HanaPluginHookReviewDisplayV2 = "hidden" | "visible" | "collapsed";
+export interface HanaPluginHookReviewDecisionV2 {
+    readonly action: "pass";
+}
+export interface HanaPluginHookReviewAppendDecisionV2 {
+    readonly action: "append";
+    /** Non-empty, at most 16384 UTF-16 code units. */
+    readonly content: string;
+    readonly display?: HanaPluginHookReviewDisplayV2;
+}
+export interface HanaPluginHookReviewReviseDecisionV2 {
+    readonly action: "revise";
+    readonly content: string;
+    readonly display?: HanaPluginHookReviewDisplayV2;
+}
+export type HanaPluginHookReviewAfterToolsDecisionV2 = HanaPluginHookReviewDecisionV2 | HanaPluginHookReviewAppendDecisionV2 | undefined;
+export type HanaPluginHookReviewBeforeDeliveryDecisionV2 = HanaPluginHookReviewDecisionV2 | HanaPluginHookReviewReviseDecisionV2 | undefined;
+/** Registration options for the native review words, passed as `onDecision`'s third argument. */
+export interface HanaPluginHookReviewOptionsV2 {
+    /** Per-call bound in ms, host-clamped to 1–180000. */
+    readonly timeoutMs?: number;
+    /** Host-clamped to 0–2. */
+    readonly maxRevisions?: number;
+}
+/** Second argument an adjudicator receives while a call is in flight. */
+export interface HanaPluginHookAdjudicatorMetaV2 {
+    readonly signal?: AbortSignal;
 }
 /**
  * The `HanaPluginHookDecisionMapV2` words a v2 app may register an adjudicator
@@ -620,7 +689,7 @@ export interface HanaPluginHookDecisionMapV2 {
  */
 export type { AppHookEvent, AppHookWord };
 /** An App adjudicator for one of the published hook words. */
-export type HanaPluginHookAdjudicatorV2<W extends AppHookWord = AppHookWord> = (invocation: HanaPluginHookDecisionMapV2[W]["invocation"]) => HanaPluginHookDecisionMapV2[W]["decision"] | Promise<HanaPluginHookDecisionMapV2[W]["decision"]>;
+export type HanaPluginHookAdjudicatorV2<W extends AppHookWord = AppHookWord> = (invocation: HanaPluginHookDecisionMapV2[W]["invocation"], meta?: HanaPluginHookAdjudicatorMetaV2) => HanaPluginHookDecisionMapV2[W]["decision"] | Promise<HanaPluginHookDecisionMapV2[W]["decision"]>;
 export type HanaPluginHookListenerV2<E extends AppHookEvent = AppHookEvent> = (invocation: HanaPluginHookEventMapV2[E]) => void | Promise<void>;
 /**
  * `hooks`: join one of the host's own session-hook decisions — rewriting the
@@ -633,7 +702,7 @@ export type HanaPluginHookListenerV2<E extends AppHookEvent = AppHookEvent> = (i
  * answers fresh on every dispatch — see `APPS.md`'s "钩子" section.
  */
 export interface HanaPluginHooksV2 {
-    readonly onDecision: <W extends AppHookWord>(word: W, adjudicator: HanaPluginHookAdjudicatorV2<W>) => () => void;
+    readonly onDecision: <W extends AppHookWord>(word: W, adjudicator: HanaPluginHookAdjudicatorV2<W>, options?: HanaPluginHookReviewOptionsV2) => () => void;
     readonly on: <E extends AppHookEvent>(event: E, listener: HanaPluginHookListenerV2<E>) => () => void;
 }
 export declare const HANA_PLUGIN_HOOKS_V2_MEMBERS: readonly string[];
