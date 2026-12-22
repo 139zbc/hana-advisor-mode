@@ -1,57 +1,18 @@
 import { hana } from "./sdk.js";
+import {
+  DECISION_LABELS,
+  DECISION_REASON_LABELS,
+  OUTCOME_LABELS,
+  RESULT_STATUS_LABELS,
+  outcomeSummaryParts,
+  summarizeOutcomes,
+} from "./shared-labels.js";
 
 const SNAPSHOT_KEY = "cost:snapshot";
 const KIND_LABELS = { consult: "按需咨询", review: "定期审阅", delivery: "交付前审阅" };
 const KIND_ORDER = ["consult", "review", "delivery"];
-const OUTCOME_LABELS = {
-  ok: "已返回",
-  advice: "已返回",
-  truncated: "已截断",
-  silent: "静默",
-  no_concerns: "无意见",
-  timed_out: "超时",
-  cancelled: "已取消",
-  steered: "被打断",
-  model_unavailable: "模型不可用",
-  context_overflow: "上下文超限",
-  provider_error: "提供方错误",
-  unknown: "未知结局",
-  error: "失败",
-  skipped_duplicate: "重复跳过",
-  retry_exhausted: "重试已达上限",
-  not_triggered: "未触发",
-};
-const LAST_STATUS_LABELS = { completed: "已完成", incomplete: "未完成", cancelled: "已取消", skipped: "已跳过" };
-// 送审结论与模型结果分开展示；旧记录缺值显示「历史未记录」。
-const DECISION_LABELS = {
-  approved: "已签发通过回执",
-  revision_requested: "已请求修订",
-  incomplete: "未确认（覆盖或证据不足）",
-  failed: "未确认（审阅失败）",
-  skipped: "未确认（未送审）",
-  cancelled: "未确认（已取消）",
-};
-const DECISION_REASON_LABELS = {
-  explicit_no_concerns: "顾问明确返回无意见",
-  advisor_advice: "顾问提出实质建议",
-  silent_but_not_exact: "顾问静默但不是精确的 NO_CONCERNS",
-  advisor_truncated: "顾问回复被输出上限截断",
-  final_answer_incomplete: "待审终稿未完整送审",
-  request_incomplete: "当前用户请求未完整送审",
-  request_unverified: "当前用户请求完整性未核实",
-  evidence_incomplete: "图片或附件证据不足",
-  coverage_unknown: "无法确认送审覆盖范围",
-  model_not_completed: "顾问模型未正常完成",
-  model_not_started: "顾问模型未真正发起",
-  execution_not_current: "本次执行身份已失效",
-  unchanged_after_revision: "要求修订后原样返回",
-  duplicate_answer: "同一答复已处理过",
-  policy_skipped: "策略跳过，未调用顾问",
-  review_failed: "顾问调用失败",
-  review_cancelled: "顾问调用已取消",
-  max_rounds: "已达到修订轮次上限",
-  insufficient_budget: "剩余预算不足最低调用预算",
-};
+// 近期调用里算“失败”的结局，用红色高亮。
+const FAILED_OUTCOMES = new Set(["error", "provider_error", "timed_out", "model_unavailable", "context_overflow", "unknown"]);
 
 const $ = (id) => document.getElementById(id);
 const BOARD = $("board");
@@ -127,24 +88,6 @@ function showStatus(text) {
   status.textContent = text || "";
 }
 
-function summarizeOutcomes(attempts) {
-  const byOutcome = attempts?.byOutcome && typeof attempts.byOutcome === "object" ? attempts.byOutcome : {};
-  const result = { total: 0, returned: 0, silent: 0, truncated: 0, timedOut: 0, failed: 0, cancelled: 0, skipped: 0 };
-  for (const [key, value] of Object.entries(byOutcome)) {
-    const count = typeof value === "number" && value > 0 ? Math.round(value) : 0;
-    if (!count) continue;
-    if (key === "ok" || key === "advice") result.returned += count;
-    else if (key === "silent" || key === "no_concerns") result.silent += count;
-    else if (key === "truncated") result.truncated += count;
-    else if (key === "timed_out") result.timedOut += count;
-    else if (key === "cancelled" || key === "steered") result.cancelled += count;
-    else if (key === "skipped_duplicate" || key === "retry_exhausted" || key === "not_triggered") result.skipped += count;
-    else result.failed += count;
-  }
-  result.total = typeof attempts?.total === "number" && attempts.total > 0 ? Math.round(attempts.total) : 0;
-  return result;
-}
-
 function renderKinds(usage) {
   const container = $("kinds");
   container.replaceChildren();
@@ -181,7 +124,7 @@ function formatLastResults(lastResults) {
   const label = (kind) => {
     const item = lastResults[kind];
     if (!item || typeof item.outcome !== "string") return "—";
-    const status = LAST_STATUS_LABELS[item.status] || item.status || "未知";
+    const status = RESULT_STATUS_LABELS[item.status] || item.status || "未知";
     const outcome = OUTCOME_LABELS[item.outcome] || item.outcome;
     const detail = item.error || (item.status === "skipped" ? item.reason : null);
     return `${status}·${outcome}${detail ? `（${String(detail).slice(0, 60)}）` : ""}`;
@@ -299,7 +242,7 @@ function renderRecent(usage) {
       ? `${tokens(entry.totalTokens)} tokens · 缓存读 ${tokens(entry.cacheRead)} / 写 ${tokens(entry.cacheWrite)}`
       : "用量未知";
     right.append(document.createTextNode(`${tokenText} · ${seconds(entry.elapsedMs, 1)} · `));
-    const outcome = el("span", `r-outcome${entry.outcome === "error" || entry.outcome === "provider_error" || entry.outcome === "timed_out" ? " error" : ""}`, OUTCOME_LABELS[entry.outcome] || entry.outcome || "");
+    const outcome = el("span", `r-outcome${FAILED_OUTCOMES.has(entry.outcome) ? " error" : ""}`, OUTCOME_LABELS[entry.outcome] || entry.outcome || "");
     right.append(outcome);
     li.append(right);
     list.append(li);
@@ -328,14 +271,7 @@ function render(snapshot) {
   const attemptsRaw = usage.attempts && typeof usage.attempts === "object" ? usage.attempts : null;
   const outcomes = summarizeOutcomes(attemptsRaw || { total: total.calls, byOutcome: { ok: total.calls } });
   $("tile-calls").textContent = tokens(outcomes.total);
-  const answered = outcomes.returned + outcomes.silent + outcomes.truncated;
-  const outcomeBits = [`已返回 ${tokens(answered)}`];
-  if (outcomes.silent) outcomeBits.push(`静默 ${tokens(outcomes.silent)}`);
-  if (outcomes.truncated) outcomeBits.push(`截断 ${tokens(outcomes.truncated)}`);
-  if (outcomes.timedOut) outcomeBits.push(`超时 ${tokens(outcomes.timedOut)}`);
-  if (outcomes.failed) outcomeBits.push(`失败 ${tokens(outcomes.failed)}`);
-  if (outcomes.cancelled) outcomeBits.push(`取消/打断 ${tokens(outcomes.cancelled)}`);
-  if (outcomes.skipped) outcomeBits.push(`策略跳过 ${tokens(outcomes.skipped)}`);
+  const outcomeBits = outcomeSummaryParts(outcomes, tokens);
   $("tile-calls-sub").textContent = `${outcomeBits.join(" · ")} · 今日已返回 ${tokens(today?.calls)} 次`;
   $("tile-tokens").textContent = tokens(total.totalTokens);
   const unknownPart = Number(total.unknownUsageCalls) > 0 ? ` · 用量未知 ${Number(total.unknownUsageCalls)} 次` : "";
@@ -354,12 +290,18 @@ function render(snapshot) {
   scheduleHeight();
 }
 
+let loadSeq = 0;
+
 async function load() {
+  const seq = ++loadSeq;
   try {
     const result = await hana.storage.global.get(SNAPSHOT_KEY);
+    // 变更事件、手动刷新与轮询可能并发：只应用最新一次请求的结果，迟到的旧响应不覆盖新快照。
+    if (seq !== loadSeq) return;
     const value = result && typeof result === "object" ? result.value : undefined;
     render(value);
   } catch (error) {
+    if (seq !== loadSeq) return;
     showStatus(`读取成本快照失败：${error instanceof Error ? error.message : String(error)}`);
   }
 }

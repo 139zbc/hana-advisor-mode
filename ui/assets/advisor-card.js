@@ -1,5 +1,6 @@
 import { hana } from "./sdk.js";
 import { renderMarkdown } from "./markdown.js";
+import { DECISION_LABELS, DECISION_REASON_LABELS, OUTCOME_LABELS } from "./shared-labels.js";
 
 const CARD = document.getElementById("card");
 const STATUS = document.getElementById("startup-status");
@@ -11,50 +12,7 @@ const LATEST_KEY = "advice:latest";
 const sessionKey = (sessionId) => `advice:session:${sessionId}`;
 const ADVICE_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const COLLAPSED_LINES = 3;
-const OUTCOME_LABELS = {
-  advice: "已返回",
-  ok: "已返回",
-  truncated: "已截断",
-  no_concerns: "无意见",
-  silent: "无意见",
-  timed_out: "超时",
-  cancelled: "已取消",
-  steered: "被打断",
-  model_unavailable: "模型不可用",
-  context_overflow: "上下文超限",
-  provider_error: "提供方错误",
-  unknown: "未知结局",
-};
-// 送审结论与模型结果分开展示；旧记录缺值显示「历史未记录」。
-const DECISION_LABELS = {
-  approved: "已签发通过回执",
-  revision_requested: "已请求修订",
-  incomplete: "未确认（覆盖或证据不足）",
-  failed: "未确认（审阅失败）",
-  skipped: "未确认（未送审）",
-  cancelled: "未确认（已取消）",
-};
-const DECISION_REASON_LABELS = {
-  explicit_no_concerns: "顾问明确返回无意见",
-  advisor_advice: "顾问提出实质建议",
-  silent_but_not_exact: "顾问静默但不是精确的 NO_CONCERNS",
-  advisor_truncated: "顾问回复被输出上限截断",
-  final_answer_incomplete: "待审终稿未完整送审",
-  request_incomplete: "当前用户请求未完整送审",
-  request_unverified: "当前用户请求完整性未核实",
-  evidence_incomplete: "图片或附件证据不足",
-  coverage_unknown: "无法确认送审覆盖范围",
-  model_not_completed: "顾问模型未正常完成",
-  model_not_started: "顾问模型未真正发起",
-  execution_not_current: "本次执行身份已失效",
-  unchanged_after_revision: "要求修订后原样返回",
-  duplicate_answer: "同一答复已处理过",
-  policy_skipped: "策略跳过，未调用顾问",
-  review_failed: "顾问调用失败",
-  review_cancelled: "顾问调用已取消",
-  max_rounds: "已达到修订轮次上限",
-  insufficient_budget: "剩余预算不足最低调用预算",
-};
+// 结局与送审结论标签来自 shared-labels.js（与成本看板同一份）。
 const IMAGE_REASON_LABELS = {
   unsupported: "模型不支持图片",
   "unavailable-or-limit": "无法读取或超出限制",

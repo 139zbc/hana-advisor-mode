@@ -542,37 +542,41 @@ function queueSave(patch) {
 async function drain() {
   if (saving) return;
   saving = true;
-  while (pendingPatch) {
-    const patch = pendingPatch;
-    pendingPatch = null;
-    setStatus("保存中…");
-    try {
-      const next = await request("POST", patch);
-      // runtime 只保存在 state.runtime 供展示，不写进 config，也不随设置 POST 提交。
-      confirmedState = { ...state, ...next, config: { ...next.config }, runtime: next.runtime ?? state.runtime };
-      stateUnconfirmed = false;
-      state = { ...confirmedState, config: { ...confirmedState.config, ...pendingPatch } };
-      renderAll();
-      setStatus(`已保存 ${clock()}`, "ok");
-      showToast("已自动保存");
-    } catch (error) {
-      let message = `保存失败：${error instanceof Error ? error.message : String(error)}`;
+  try {
+    while (pendingPatch) {
+      const patch = pendingPatch;
+      pendingPatch = null;
+      setStatus("保存中…");
       try {
-        const next = await request("GET");
-        confirmedState = { ...state, ...next, config: { ...next.config }, runtime: next.runtime };
+        const next = await request("POST", patch);
+        // runtime 只保存在 state.runtime 供展示，不写进 config，也不随设置 POST 提交。
+        confirmedState = { ...state, ...next, config: { ...next.config }, runtime: next.runtime ?? state.runtime };
         stateUnconfirmed = false;
-        message += "；已回读当前设置";
-      } catch {
-        stateUnconfirmed = true;
-        message += "；状态未确认，已撤回至最后确认的设置";
+        state = { ...confirmedState, config: { ...confirmedState.config, ...pendingPatch } };
+        renderAll();
+        setStatus(`已保存 ${clock()}`, "ok");
+        showToast("已自动保存");
+      } catch (error) {
+        let message = `保存失败：${error instanceof Error ? error.message : String(error)}`;
+        try {
+          const next = await request("GET");
+          confirmedState = { ...state, ...next, config: { ...next.config }, runtime: next.runtime };
+          stateUnconfirmed = false;
+          message += "；已回读当前设置";
+        } catch {
+          stateUnconfirmed = true;
+          message += "；状态未确认，已撤回至最后确认的设置";
+        }
+        state = { ...confirmedState, config: { ...confirmedState.config, ...pendingPatch } };
+        renderAll();
+        setStatus(message, "err");
+        showToast(message, "err");
       }
-      state = { ...confirmedState, config: { ...confirmedState.config, ...pendingPatch } };
-      renderAll();
-      setStatus(message, "err");
-      showToast(message, "err");
     }
+  } finally {
+    // 即使异常分支里的渲染报错，也不能把保存锁永久留在 true。
+    saving = false;
   }
-  saving = false;
 }
 
 function onProviderChange(provider) {
@@ -614,11 +618,13 @@ function bind() {
     const input = $(key);
     input.addEventListener("change", () => {
       const raw = input.value.trim();
-      if (raw === "") {
+      const parsed = raw === "" ? Number.NaN : Number(raw);
+      if (!Number.isFinite(parsed)) {
+        // 非数字输入直接回退到当前值，不把 NaN 提交给后端。
         input.value = String(state.config[key]);
         return;
       }
-      queueSave({ [key]: Number(raw) });
+      queueSave({ [key]: parsed });
     });
   }
   $("debug").addEventListener("change", () => queueSave({ debug: $("debug").checked }));
@@ -626,6 +632,8 @@ function bind() {
 
 const THEME_STYLE_ATTR = "data-hana-theme-style";
 let appliedThemeKey = "";
+/** 主题请求序号：快速切主题时，慢响应不能覆盖新主题。 */
+let themeSeq = 0;
 
 /** 从 hana.theme 快照里取当前主题名与样式表样式地址；auto 主题用 palettes[appearance]。 */
 function themeSource(snapshot) {
@@ -656,6 +664,7 @@ async function applyHostTheme(snapshot) {
   const key = `${source.theme}|${source.cssUrl}|${source.appearance || ""}`;
   if (key === appliedThemeKey) return;
   appliedThemeKey = key;
+  const seq = ++themeSeq;
   const root = document.documentElement;
   if (source.theme) root.dataset.theme = source.theme;
   if (source.appearance === "light" || source.appearance === "dark") root.dataset.appearance = source.appearance;
@@ -664,6 +673,7 @@ async function applyHostTheme(snapshot) {
     const response = await fetch(source.cssUrl, { credentials: "same-origin" });
     if (!response.ok) throw new Error(`theme stylesheet ${response.status}`);
     const css = await response.text();
+    if (seq !== themeSeq) return;
     let style = document.head.querySelector(`style[${THEME_STYLE_ATTR}]`);
     if (!style) {
       style = document.createElement("style");
@@ -672,7 +682,7 @@ async function applyHostTheme(snapshot) {
     }
     style.textContent = css;
   } catch (error) {
-    appliedThemeKey = "";
+    if (seq === themeSeq) appliedThemeKey = "";
     console.warn("[advisor-settings] 读取宿主主题样式失败，沿用默认配色", error);
   }
 }
