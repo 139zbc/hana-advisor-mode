@@ -8,6 +8,7 @@ import {
   buildAdvisorPrompt,
   collectImages,
   deliveryObjectKey,
+  dropResolvedImage,
   hashText,
   isFinalAssistantMessage,
   linearizeEntries,
@@ -18,6 +19,8 @@ import {
   withFinalMessage,
 } from "./lib/context.js";
 import { acceptancePrompt, buildDeliveryText, buildPatrolText, deliveryPrompt, isSilent, patrolPrompt } from "./lib/prompts.js";
+import { IMAGE_PROBE_DESCRIPTION, IMAGE_PROBE_TOOL_NAME, runImageProbe, strictBranchSnapshot } from "./lib/image-probe.js";
+import { prepareAdvisorImageInfo } from "./lib/image-attach.js";
 import {
   DECISION_STATUSES,
   buildDecision,
@@ -149,7 +152,7 @@ function toolResultMessage(invocation) {
 
 /** 主模型经 tool_call 调本 App 的 advisor 工具时，外层工具名是 tool_call，详情里带 bridgedTool。 */
 function isOwnToolInvocation(invocation) {
-  if (invocation?.toolName === "advisor" || invocation?.toolName === "advisorToggle") return true;
+  if (invocation?.toolName === "advisor" || invocation?.toolName === "advisorToggle" || invocation?.toolName === IMAGE_PROBE_TOOL_NAME) return true;
   const bridged = invocation?.details?.bridgedTool;
   return Boolean(bridged && typeof bridged === "object" && bridged.server === APP_ID);
 }
@@ -810,59 +813,91 @@ export default defineApp(async (sdk) => {
   }
 
   /**
-   * 组装一次送审输入：图片只转发会话条目里的内联 base64 图片；模型 input 不含 image 时不转发，
-   * 改用明确的无图提示词；投影里的图片占位写明附带或省略原因。
+   * 组装一次送审输入：图片转发会话条目的内联 base64 图片，以及按需咨询传入的已校验 resolved 引用图片；
+   * 模型 input 不含 image 时不转发，改用明确的无图提示词；投影里的图片占位写明附带或省略原因。
    * finalMessage / requestTargetId 只用于生成待审对象级覆盖证据（终稿与用户请求是否完整送审）。
    */
-  function buildAdvisorInput(messages, { cfg, target, focus, promptFn, requestView = null, finalMessage = null, requestTargetId = null }) {
-    const imageInfo = collectImages(messages);
+  function buildAdvisorInput(messages, { cfg, target, focus, promptFn, requestView = null, finalMessage = null, requestTargetId = null, imageInfo: imageInfoOverride = null }) {
     const supportsVision = modelSupportsVision(target?.info);
-    const images = supportsVision ? imageInfo.images : [];
-    const seesImages = images.length > 0;
-    const imageRecords = normalizeImageRecords(imageInfo.imageRecords, {
-      imageMode: supportsVision ? null : "omitted-unsupported",
-    });
-    const imagesCoverage = {
-      total: imageInfo.total,
-      included: images.length,
-      omitted: imageInfo.total - images.length,
-      supported: supportsVision,
-      imageRecords,
-      references: imageInfo.reasons.reference || 0,
-      reason:
-        imageInfo.total === 0
-          ? null
-          : !supportsVision
-            ? "unsupported"
-            : images.length === 0
-              ? (imageInfo.reasons.reference || 0) >= imageInfo.total
-                ? "reference-only"
-                : "unavailable-or-limit"
-              : images.length < imageInfo.total
-                ? "partial"
-                : null,
-      reasons: imageInfo.reasons,
+    let imageInfo = imageInfoOverride ?? collectImages(messages);
+    const assemble = (info) => {
+      const images = supportsVision ? info.images : [];
+      const seesImages = images.length > 0;
+      const imageRecords = normalizeImageRecords(info.imageRecords, {
+        imageMode: supportsVision ? null : "omitted-unsupported",
+      });
+      const resolution = info?.resolution && typeof info.resolution === "object" ? info.resolution : null;
+      const resolutionReason = resolution && resolution.attempted === true && resolution.attached !== true && typeof resolution.reason === "string" && resolution.reason
+        ? resolution.reason
+        : null;
+      const resolutionCoverage = resolution
+        ? { attempted: resolution.attempted === true, attached: resolution.attached === true, reason: resolutionReason }
+        : null;
+      const imagesCoverage = {
+        total: info.total,
+        included: images.length,
+        omitted: info.total - images.length,
+        supported: supportsVision,
+        imageRecords,
+        references: info.reasons.reference || 0,
+        reason:
+          info.total === 0
+            ? null
+            : !supportsVision
+              ? "unsupported"
+              : images.length === 0
+                ? resolutionReason || ((info.reasons.reference || 0) >= info.total ? "reference-only" : "unavailable-or-limit")
+                : images.length < info.total
+                  ? "partial"
+                  : null,
+        reasons: info.reasons,
+        resolution: resolutionCoverage,
+      };
+      let imageMode = null;
+      if (info.total > 0) {
+        if (!supportsVision) imageMode = "omitted-unsupported";
+        else if (images.length === 0) {
+          imageMode = (resolutionReason || (info.reasons.reference || 0) >= info.total) ? "omitted-reference" : "omitted-limit";
+        } else if (images.length < info.total) imageMode = "mixed";
+        else imageMode = "attached";
+      }
+      const systemPrompt = promptFn(cfg.maxWords, { images: seesImages });
+      const projection = buildAdvisorPrompt(messages, {
+        ...cfg,
+        focus,
+        modelInfo: target?.info,
+        systemPrompt,
+        imageMode,
+        imagesCoverage,
+        ...(requestView ? { requestView } : {}),
+        ...(finalMessage ? { finalMessage } : {}),
+        ...(requestTargetId ? { requestTargetId } : {}),
+      });
+      return { images, seesImages, imagesCoverage, imageMode, systemPrompt, projection };
     };
-    let imageMode = null;
-    if (imageInfo.total > 0) {
-      if (!supportsVision) imageMode = "omitted-unsupported";
-      else if (images.length === 0) {
-        imageMode = (imageInfo.reasons.reference || 0) >= imageInfo.total ? "omitted-reference" : "omitted-limit";
-      } else if (images.length < imageInfo.total) imageMode = "mixed";
-      else imageMode = "attached";
+    let assembled = assemble(imageInfo);
+    // 新 resolved 图片只在承载它的消息真实进入投影且未被裁剪时才随请求附带；
+    // 否则降级该记录并只重建一次 prompt，不为了附图扩充历史预算。旧 inline 行为不动。
+    if (supportsVision && Array.isArray(imageInfo?.imageRecords)) {
+      const resolvedRecord = imageInfo.imageRecords.find(
+        (record) => record?.resolved === true && record.included === true && Number.isInteger(record.messageIndex),
+      );
+      if (resolvedRecord) {
+        const blocks = Array.isArray(assembled.projection?.blocks) ? assembled.projection.blocks : [];
+        const block = blocks.find((item) => item?.messageIndex === resolvedRecord.messageIndex);
+        let orphanReason = null;
+        if (!block || block.omitted === true) orphanReason = "projection-omitted";
+        else if (block.partClipped === true || block.budgetClipped === true) orphanReason = "projection-clipped";
+        if (orphanReason) {
+          const downgraded = dropResolvedImage(imageInfo, resolvedRecord.messageIndex, orphanReason);
+          if (downgraded) {
+            imageInfo = downgraded;
+            assembled = assemble(imageInfo);
+          }
+        }
+      }
     }
-    const systemPrompt = promptFn(cfg.maxWords, { images: seesImages });
-    const projection = buildAdvisorPrompt(messages, {
-      ...cfg,
-      focus,
-      modelInfo: target?.info,
-      systemPrompt,
-      imageMode,
-      imagesCoverage,
-      ...(requestView ? { requestView } : {}),
-      ...(finalMessage ? { finalMessage } : {}),
-      ...(requestTargetId ? { requestTargetId } : {}),
-    });
+    const { images, seesImages, imagesCoverage, imageMode, systemPrompt, projection } = assembled;
     if (requestView) {
       // 请求视图的来源信息由投影默认 requestView 承接：只给来源/叶子等定位字段，不带 callToken、system 提示。
       const projected = projection.coverage?.requestView || {};
@@ -1067,6 +1102,7 @@ export default defineApp(async (sdk) => {
         // 入口按最新设置对账：宿主可能还握着切模式前的旧工具句柄，先同步 wanted 与可见性。
         setToolWanted(cfg);
         void syncAdvisorTool();
+        void syncProbeTool();
         if (!validateConfig(cfg)) {
           return textResult(`顾问暂不可用：读取设置失败，当前状态未确认。${KEEP_GOING}`);
         }
@@ -1153,13 +1189,117 @@ export default defineApp(async (sdk) => {
           if (readStep.error) return fail("unknown", `读取会话失败（${reasonOf(readStep.error)}）`);
           const read = readStep.value;
           const leafId = typeof read?.leafId === "string" ? read.leafId : null;
-          const messages = linearizeEntries(read.entries, leafId);
-          const hasSessionContent = messages.some((message) => projectMessage(message).length > 0);
+          let messages = linearizeEntries(read?.entries, leafId);
+          let hasSessionContent = messages.some((message) => projectMessage(message).length > 0);
+          // 仅按需咨询在模型支持视觉且宿主提供正式资源接口时，尝试解析当前分支最近 1 张可信引用图。
+          // 图片失败只影响附图；配置/会话/分支守卫失效则不发任何模型请求。
+          const imageAttempt = hasSessionContent &&
+            modelSupportsVision(target?.info) &&
+            typeof sdk.resources?.stat === "function" &&
+            typeof sdk.resources?.read === "function";
+          // 入口 read 的严格分支快照：后续 helper 二次 read 与最终模型前 guard 都必须与之完全同份。
+          let initialFingerprint = null;
+          if (imageAttempt) {
+            const initialBranch = strictBranchSnapshot(read?.entries, leafId);
+            if (!initialBranch.ok) {
+              return fail("cancelled", "会话分支无法确认，本次顾问调用取消", null, budget);
+            }
+            initialFingerprint = initialBranch.fingerprint;
+            messages = initialBranch.messages;
+            hasSessionContent = messages.some((message) => projectMessage(message).length > 0);
+          }
           const requestView = hasSessionContent
             ? { toolName: "advisor", focus: args?.focus, source: "session-entries", leafId }
             : null;
           // 最近一条用户消息的稳定条目 id；定位不唯一或缺失时为 null（由投影按三态记为未核实）。
           const requestTargetId = requestTarget(messages)?.id ?? null;
+          let imageInfoOverride = null;
+          if (imageAttempt) {
+            if (!validateConfig(cfg)) {
+              return fail("cancelled", "顾问设置已变更，本次顾问调用取消", null, budget);
+            }
+            const prepStep = await lifecycle.guard(prepareAdvisorImageInfo({
+              sdk,
+              messages,
+              sessionId: cfg.control.record.id,
+              sessionPath,
+              callToken: args?.context?.callToken,
+              control,
+              ticket,
+              validateConfig,
+              confirmConfig: (session, tk) => readConfirmedConfig("advisor", session, tk),
+              turnOf: (current) => state.for(keyFor(current)).turn,
+              expectedFingerprint: initialFingerprint,
+            }));
+            if (prepStep.aborted) {
+              const abortedOutcome = prepStep.outcome;
+              return fail(abortedOutcome, outcomeReasonText(abortedOutcome, lifecycle.deadlineMs), null, budget);
+            }
+            if (prepStep.error) {
+              return fail("unknown", "图片读取准备失败，未调用顾问模型", null, budget);
+            }
+            const prep = prepStep.value;
+            if (prep?.outcome?.fatal) {
+              const outcome = lifecycle.aborted() ? lifecycle.outcome() : st.turn !== turn ? "steered" : "cancelled";
+              const guardReason = prep.outcome.reason;
+              const configGuard = guardReason === "config-changed" || guardReason === "config-unconfirmed" ||
+                guardReason === "mode-off" || guardReason === "mode-not-ondemand" ||
+                guardReason === "session-off" || guardReason === "session-mismatch" ||
+                guardReason === "call-token-invalid";
+              const reason = outcome === "steered" || outcome === "timed_out"
+                ? outcomeReasonText(outcome, lifecycle.deadlineMs)
+                : configGuard
+                  ? "顾问设置已变更，本次顾问调用取消"
+                  : "会话分支已变更，本次顾问调用取消";
+              return fail(outcome, reason, null, budget);
+            }
+            if (prep?.imageInfo) imageInfoOverride = prep.imageInfo;
+            // 无论附图成功还是资源失败后继续文字咨询，模型前都再做正式配置确认 + entries 快照复核；
+            // 最后一个 await 是 entries，之后只做同步校验再启动模型流。
+            const finalGuard = async () => {
+              const latestCfg = await readConfirmedConfig("advisor", { sessionId: cfg.control.record.id, sessionPath }, ticket);
+              if (!latestCfg || !validateConfig(latestCfg) || !validateConfig(cfg)) {
+                return { ok: false, reason: "config-changed" };
+              }
+              let latest;
+              try {
+                latest = await sdk.sessions.entries({ sessionId: cfg.control.record.id, scope: "all" });
+              } catch {
+                return { ok: false, reason: "session-changed" };
+              }
+              if (!latest || !Array.isArray(latest.entries) || latest.sessionId !== cfg.control.record.id) {
+                return { ok: false, reason: "session-changed" };
+              }
+              const snapshot = strictBranchSnapshot(latest.entries, latest.leafId);
+              if (!snapshot.ok || snapshot.fingerprint !== initialFingerprint) {
+                return { ok: false, reason: "session-changed" };
+              }
+              if (!validateConfig(cfg)) return { ok: false, reason: "config-changed" };
+              if (st.turn !== turn) return { ok: false, reason: "session-changed" };
+              return { ok: true };
+            };
+            const guardStep = await lifecycle.guard(finalGuard());
+            if (guardStep.aborted) {
+              const abortedOutcome = guardStep.outcome;
+              return fail(abortedOutcome, outcomeReasonText(abortedOutcome, lifecycle.deadlineMs), null, budget);
+            }
+            if (guardStep.error) {
+              return fail("unknown", "图片读取后守卫失败，未调用顾问模型", null, budget);
+            }
+            if (!guardStep.value?.ok) {
+              const outcome = lifecycle.aborted() ? lifecycle.outcome() : st.turn !== turn ? "steered" : "cancelled";
+              const guardReason = guardStep.value?.reason;
+              const reason = outcome === "steered" || outcome === "timed_out"
+                ? outcomeReasonText(outcome, lifecycle.deadlineMs)
+                : guardReason === "config-changed"
+                  ? "顾问设置已变更，本次顾问调用取消"
+                  : "会话分支已变更，本次顾问调用取消";
+              return fail(outcome, reason, null, budget);
+            }
+            if (!validateConfig(cfg)) {
+              return fail("cancelled", "顾问设置已变更，本次顾问调用取消", null, budget);
+            }
+          }
           const input = buildAdvisorInput(messages, {
             cfg,
             target,
@@ -1167,6 +1307,7 @@ export default defineApp(async (sdk) => {
             requestView,
             requestTargetId,
             promptFn: acceptancePrompt,
+            ...(imageInfoOverride ? { imageInfo: imageInfoOverride } : {}),
           });
           const projection = input.projection;
           if (!hasSessionContent || !projection.count) {
@@ -1338,10 +1479,42 @@ export default defineApp(async (sdk) => {
     };
   }
 
+  function imageProbeToolSpec() {
+    return {
+      name: IMAGE_PROBE_TOOL_NAME,
+      description: IMAGE_PROBE_DESCRIPTION,
+      parameters: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      sessionPermission: { readOnly: true },
+      execute: async (args) => runImageProbe({
+        sdk,
+        args,
+        control,
+        validateConfig,
+        confirmConfig: (session, ticket) => readConfirmedConfig("advisor_image_probe", session, ticket),
+        turnOf: (cfg) => state.for(keyFor(cfg)).turn,
+        onConfigConfirmed: (cfg) => {
+          setToolWanted(cfg);
+          void syncAdvisorTool();
+          void syncProbeTool();
+        },
+      }),
+    };
+  }
+
   let toolVisible = false;
   let toolWanted = false;
   let toolReceipt = null;
   let toolSyncing = false;
+  /** advisor_image_probe 只有宿主提供正式 resources.stat/read 时才注册；单独对账，注册失败不影响 advisor。 */
+  const probeSupported = typeof sdk.resources?.stat === "function" && typeof sdk.resources?.read === "function";
+  let probeVisible = false;
+  let probeWanted = false;
+  let probeReceipt = null;
+  let probeSyncing = false;
 
   /** 把工具注册状态对到 toolWanted；并发调用只跑一份，后到的靠已运行的那份循环收敛。 */
   async function syncAdvisorTool() {
@@ -1374,8 +1547,35 @@ export default defineApp(async (sdk) => {
     }
   }
 
+  async function syncProbeTool() {
+    if (!probeSupported || probeSyncing) return;
+    probeSyncing = true;
+    try {
+      while (probeWanted !== probeVisible) {
+        const desired = probeWanted;
+        if (desired) {
+          const receipt = await sdk.tools.register(imageProbeToolSpec());
+          probeReceipt = receipt;
+          probeVisible = true;
+        } else {
+          const receipt = probeReceipt;
+          if (receipt && typeof receipt.disposeAsync === "function") await receipt.disposeAsync();
+          else if (receipt && typeof receipt.dispose === "function") await receipt.dispose();
+          probeReceipt = null;
+          probeVisible = false;
+        }
+      }
+    } catch (error) {
+      // 诊断工具注册或注销失败不改变 advisor 的现有状态，下一次对账再重试。
+      await log(`hana-advisor-mode: 切换 advisor_image_probe 工具可见性失败：${reasonOf(error)}`);
+    } finally {
+      probeSyncing = false;
+    }
+  }
+
   function setToolWanted(cfg) {
     toolWanted = (cfg?.globalMode ?? cfg?.mode) === "ondemand";
+    probeWanted = toolWanted && probeSupported;
   }
 
   /** 重读设置（跳过缓存）后对一次工具可见性。 */
@@ -1383,6 +1583,7 @@ export default defineApp(async (sdk) => {
     const cfg = await config.read({ fresh: true });
     setToolWanted(validateConfig(cfg) ? cfg : null);
     await syncAdvisorTool();
+    await syncProbeTool();
     if (validateConfig(cfg)) {
       await syncNativeRegistrations(cfg);
     }
@@ -1559,6 +1760,7 @@ export default defineApp(async (sdk) => {
       const cfg = await config.read({ fresh: true });
       setToolWanted(cfg);
       await syncAdvisorTool();
+      await syncProbeTool();
       if (!validateConfig(cfg)) throw new Error("读取设置失败，状态未确认");
       await syncNativeRegistrations(cfg);
       if (cfg.mode === "off") {
@@ -2029,6 +2231,7 @@ export default defineApp(async (sdk) => {
     // 顺手对一次工具可见性（设置变更不推送，钩子是最早能感知的时机）。
     setToolWanted(cfg);
     void syncAdvisorTool();
+    void syncProbeTool();
 
     // 本 App 自己的 advisor 调用（含 tool_call 桥接）不计工具执行次数，也不触发审阅。
     if (isOwnToolInvocation(invocation)) {
@@ -2562,6 +2765,7 @@ export default defineApp(async (sdk) => {
     if (!cfg) return undefined;
     setToolWanted(cfg);
     void syncAdvisorTool();
+    void syncProbeTool();
     // Early 同步审阅接管时（该阶段已注册且未被可靠判定为未授权），不再走后台交付审阅（避免与同步通道重复审）。
     if (cfg.mode === "periodic") {
       const runtime = await resolveReviewRuntime(cfg);
@@ -2833,6 +3037,7 @@ export default defineApp(async (sdk) => {
     if (!cfg) return controlStale(cfg) ? disabledResult() : configChangedResult();
     setToolWanted(cfg);
     void syncAdvisorTool();
+    void syncProbeTool();
     if (cfg.sessionAdvisor === "off") return disabled();
     if (cfg.mode !== "periodic") {
       if (cfg.debug) await log(`hana-advisor-mode debug: ${tag} skipped reason=config mode=${cfg.mode}`);
@@ -3169,6 +3374,7 @@ export default defineApp(async (sdk) => {
     if (!cfg) return controlStale(cfg) ? disabledResult() : configChangedResult();
     setToolWanted(cfg);
     void syncAdvisorTool();
+    void syncProbeTool();
     if (cfg.sessionAdvisor === "off") return disabled();
     if (cfg.mode !== "periodic") return undefined;
 

@@ -41,8 +41,9 @@
 | `app/hooks.review-revise` | 原生要求修订的额外写权限 |
 | `app/input.status` | 会话开关、顾问等待状态 |
 | `app/usage.read` | 成本看板读取宿主账本 |
+| `app/resources.read` | 用于 `advisor_image_probe` 诊断及按需咨询解析当前会话最新 1 张可信引用图片；宿主权限本身仍是通用资源读取能力，本 App 只在执行入口按当前会话与可信元数据收窄调用范围，不表示宿主授予的权限被缩窄 |
 
-十五项能力按实际需要在设置的安全页授权，没有单独声明 App 网络权限；顾问模型请求仍会向所选提供方发送材料。缺少执行钩子时，依赖该钩子的后台巡检也不能运行，不能把“同步未接管”理解为“后台一定可用”。后台最终审阅还依赖表中的触发、写回和起轮权限。
+十六项能力按实际需要在设置的安全页授权，没有单独声明 App 网络权限；顾问模型请求仍会向所选提供方发送材料。缺少执行钩子时，依赖该钩子的后台巡检也不能运行，不能把“同步未接管”理解为“后台一定可用”。后台最终审阅还依赖表中的触发、写回和起轮权限。
 
 ### 原生通道
 
@@ -120,7 +121,34 @@ advisor 允许可选 focus（与 MiniMax 零参数工具仍有差异）。输入
 
 存储的送审结论摘要（`coverageSummary`）保留紧凑请求证据：`requestEvaluated` 标识是否由新逻辑评估，`requestEvidenceReason` 保留具体原因码（如 `target-id-missing`、`block-missing`、`budget-clipped`），不含正文，使新记录未核实与明确不完整不碰撞。旧摘要缺这两个字段，不做全量迁移；成本看板与 `/advisor_stats` 紧凑输出按历史既有原因标签显示（新 `request_unverified` 映射已补齐），历史中性兼容仅 advisor-card 完整 coverage 卡生效。
 
-图片只从 user/toolResult 的有效内联块选取，最多 4 张、png/jpeg/webp/gif，并受体积与压缩边界限制。引用型附件没有可转发字节时不私自读路径，标为省略；顾问不支持视觉时也不发图。图片集合与主模型实际可见范围未验证一致。无图提示禁止顾问假装看图或反复索取自己仍收不到的截图。
+图片只从 user/toolResult 的有效内联块选取，最多 4 张、png/jpeg/webp/gif，并受体积与压缩边界限制。引用型附件默认不私自读路径，标为省略；按需咨询在模型支持视觉且宿主提供正式资源接口时，仅额外尝试解析当前分支最近 1 张可信引用图（见下节）。顾问不支持视觉时既不读资源也不发图。图片集合与主模型实际可见范围未验证一致。无图提示禁止顾问假装看图或反复索取自己仍收不到的截图。
+
+### 图片读取最小诊断（0.12.0-early.20）
+
+`advisor_image_probe` 是独立诊断工具，不接入常规 advisor 输入，不调用任何模型，也不记录到顾问用量。它不带任何模型可填参数（拒绝 fileId/path/sessionId 等额外参数），只在用户明确要求诊断当前会话图片读取时调用，不自动调用；执行时必须为按需咨询模式、会话顾问未关闭、配置身份已确认且存在真实 callToken。
+
+- 只使用宿主盖章的稳定 `sess_` 会话身份与真实 `callToken`，不信任模型参数；资源 ref 显式带上调用上下文的 `sessionId`，`sdk.sessions.entries` 若返回非当前会话即拒绝。资源调用只使用正式 `sdk.resources.stat/read({ kind: "session-file", fileId, sessionId })`，不附加自造 SDK options，也不回退裸文件系统。
+- 分支必须能严格确认：`leafId` 非空、存在、条目 id 唯一且父链无环/无断链；任一不满足直接 `branch-unconfirmed`，不会退回全量条目或 `linearizeEntries` 的顺序 fallback，也不读资源。
+- 从当前分支压缩后的最近一条可信 `hanaImage` 元数据（`user` + `source=user` 或 `toolResult` + `source=tool`）选一张；文本里的 `[attached_image: …]` 或伪造 JSON 不算图片引用，压缩前图片、assistant 图片与来源不匹配都拒绝。
+- 读前校验元数据形状（version/occurrenceId/fileId/assetRevisionId/mimeType/encodedBytes）且单张上限 512 KiB；stat 必须存在、非目录、`version.size` 为安全正整数且与 `encodedBytes` 一致；read 返回内容只接受 Buffer / Uint8Array / 严格 Buffer JSON，不猜 base64，其他形状拒绝；字节长度、图片魔数与 sha256 必须分别与元数据一致。
+- 读取前后重查配置代际、会话控制代际与条目叶节点/最近用户（包含换用户与分支切换）；最后一次配置确认后再做最终 entries 复核（最后一个 await），之后只做同步校验与哈希/魔数比较再返回；取消或变更期间结果不会成功。
+- 成功只返回 `success/status/readable/mimeType/bytes/hashMatched/entryId/occurrenceId/assetRevisionId/fileId` 等安全字段；失败返回独立 `reason`（如 `resource-denied`、`no-image`、`compacted`、`too-large`、`size-mismatch`、`mime-mismatch`、`hash-mismatch`、`config-changed`、`session-changed`）。结果、文本与日志不包含图片字节/base64、文件路径、callToken 或原始错误路径。
+
+`app/resources.read` 在本 App 仅用于诊断链路与按需咨询最近 1 张引用图片解析，但宿主批准的是全局 always 通用资源读取权限，不是宿主级同会话隔离；本 App 只是在代码里自限为当前调用会话（显式 sessionId + 元数据来源 + 前后控制/叶节点核对），这不等于权限本身被缩窄。
+
+本诊断走通用 ResourceIO 通道，不声称与宿主完整图片/媒体校验等价：没有专用 symlink 校验，也不解析完整图片容器或像素；只做大小、sha256、魔数验证。读取成功只说明该引用可通过资源接口取回并匹配元数据，不代表图片被发送给顾问或模型看到。
+
+### 按需咨询引用图片（0.12.0-early.21）
+
+仅按需咨询（`ondemand`）用户调用 `advisor` 的路径会把当前分支压缩后最近 1 张可信 `hanaImage` 引用图接入本次顾问请求；定期审阅、后台巡检、交付审阅与同步通道全部保持原 `collectImages` 行为，不读取图片资源。
+
+- 仅在顾问模型 `input` 声明图片且宿主提供正式 `sdk.resources.stat/read` 时尝试；模型不支持图片就不读资源。读取器与 `advisor_image_probe` 共用同一严格核心：稳定 `sess_` 会话、真实 `callToken`、strict branch、512 KiB 上限、`stat` 大小/类型、`read` 字节长度/魔数/sha256 与控制代际/turn/最终 entries 复核。不解析正文路径/URL/SessionFile `fileId`，不绕过认证，不回退裸文件系统。
+- 只取最新 1 张，不额外提取其他历史引用；最多仍为 4 张且单张 base64 与总大小沿用原限制。成功时在 `collectImages` 基底上只把对应那一条逻辑引用记录原地标 `included:true / reason:"included" / attachmentIndex / resolved:true`，`source` 仍为 `reference`；按消息内顺序配对 metadata 与记录（`attached_image` marker 常在 part0、`hanaImage` 在 part1，不按相同 partIndex 猜测或添加重复图片）。映射歧义拒绝附图并标 `unknown`。其他历史 `compacted`/`reference` 记录原因保留。
+- 投影占位、图片系统提示、`coverage.evidenceIncomplete` 均由最终实际 `imageInfo` 生成；`images.resolution` 记录是否尝试与安全原因码，`images.reason` 失败时给出具体代码（如 `resource-denied`、`too-large`、`hash-mismatch`、`unsupported-version`、`unknown`、`projection-omitted`/`projection-clipped`），卡片提供可读映射。
+- 入口 read 的严格分支快照作为基线：附图准备器的二次 read 必须与入口完全同份，模型前最终守卫对成功与资源失败降级两条路径都重新 confirmConfig 再 entries 并比对同一快照；生命周期、配置、换轮或分支失效时不发任何模型请求。
+- 新 resolved 图片只在承载消息真实进入最终投影且未被 omitted/partClipped/budgetClipped 时才附带；否则降级该记录为 `projection-omitted`/`projection-clipped`，移除该图、重排 attachmentIndex 并重建一次 prompt，不扩充历史预算；原 inline 行为不动。投影头说明已改为“图片仅限本次实际附带的内容”，不把引用图误称为内联块。
+- 资源拒绝/缺失/过大/大小/魔数/哈希不符等失败仍继续文字咨询并在 `images` 记录具体原因，不标 `included`、不默默假装看图。
+- 实际读取产生的 `filePath`、`error.message`、字节/base64 不送入顾问、卡片存储或日志；字节只进入本次模型请求与去重指纹。模型前最终守卫顺序为 confirmConfig 后 entries，最后 `await` 是 entries 快照复核，之后只做同步校验再启动模型流。限制：该链路不是宿主级原子事务，不能声称与主模型最终请求完全一致。
 
 按需、途中、最终三类提示词区分任务阶段。顾问对照用户原话提建议，可被证据反驳；不能因历史已省略就断言主模型没做，也不能自行增加提交、安装等流程要求。
 

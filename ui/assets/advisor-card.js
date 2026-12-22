@@ -60,6 +60,20 @@ const IMAGE_REASON_LABELS = {
   "unavailable-or-limit": "无法读取或超出限制",
   "reference-only": "会话只保存图片引用",
   partial: "部分省略",
+  "resource-denied": "资源读取被拒绝",
+  "resource-not-found": "图片资源不存在或已过期",
+  "resource-not-file": "图片资源不是文件",
+  "resources-unavailable": "宿主资源接口不可用",
+  "resource-stat-failed": "图片资源检查失败",
+  "resource-read-failed": "图片资源读取失败",
+  "too-large": "图片超过读取大小限制",
+  "unsupported-version": "图片元数据版本不符",
+  "size-mismatch": "图片大小与元数据不符",
+  "mime-mismatch": "图片类型与元数据不符",
+  "hash-mismatch": "图片内容校验不符",
+  "projection-omitted": "原消息未进入本次投影",
+  "projection-clipped": "原消息在投影中被裁剪",
+  unknown: "无法确定图片引用位置",
 };
 
 /** false 只在本次 evidence 确有缺失/裁剪证据时才算「未完整送审」；旧记录或未知一律说不完整未核实。 */
