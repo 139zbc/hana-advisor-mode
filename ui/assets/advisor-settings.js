@@ -1,5 +1,6 @@
 import { hana } from "./sdk.js";
 import { followHostTheme } from "./host-theme.js";
+import { phaseReasonText } from "./phase-reason.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -10,7 +11,6 @@ const MODE_HINTS = {
   periodic: "按工具次数巡检，并在交付前审阅；不提供主动咨询工具。",
 };
 
-const SYNC_UNCONFIRMED_TEXT = "已注册但授权未确认，暂不启用后台补审以免重复，本次可能未经审阅；后续事件会重新探测，可检查应用权限或切换介入方式。";
 const SYNC_UNKNOWN_TEXT = "同步状态未知：无法保证本次已审阅，暂不启用后台补审以免重复；后续事件会重新探测，可检查应用权限或切换介入方式。";
 const PHASE_LABELS = { review: "途中定期审阅", delivery: "交付前审阅" };
 const PHASE_STATUS_LABELS = { off: "关闭", active: "同步生效", fallback: "同步未生效", unconfirmed: "授权未确认" };
@@ -44,30 +44,11 @@ function syncAuthorizationLabel(runtime) {
   return raw && raw !== "unknown" ? `未确认（${raw}）` : "未确认";
 }
 
-/** 阶段原因：已知 reason 代码用前端短映射；只有未知代码才退回 runtime 的 reasonText。 */
-function phaseReasonLabel(phaseName, phase) {
-  switch (phase?.reason) {
-    case "post-execute-unavailable":
-      return "缺少 tools/post-execute 钩子：同步计数与后台计数共用它，途中审阅不可用；检查权限后重载App";
-    case "post-execute-not-authorized":
-      return "未获 app/hooks.tools-post-execute 授权：同步与后台途中审阅都不可用；检查权限后重载App";
-    case "post-execute-unconfirmed":
-      return "app/hooks.tools-post-execute 授权未确认：暂不注册途中审阅；后台是否可用取决于实际授权；检查权限后重载App";
-    case "delivery-not-registered":
-      return phaseName === "review"
-        ? "原生交付前审阅未注册，途中审阅改试后台路径（依赖 tools/post-execute 可用且已授权）"
-        : "原生交付前审阅未注册，最终答复改试后台交付审阅（依赖 messages/post-assistant 可用）";
-    case "hooks-not-registered":
-      return phaseName === "delivery" ? "同步钩子未注册，最终答复改试后台交付审阅（依赖 messages/post-assistant 可用）" : "同步钩子未注册，途中审阅改试后台路径（依赖 tools/post-execute 可用且已授权）";
-    case "not-authorized":
-      return phaseName === "delivery" ? "同步钩子未授权，最终答复改试后台交付审阅（依赖 messages/post-assistant 可用）" : "同步钩子未授权，途中审阅改试后台路径（依赖 tools/post-execute 可用且已授权）";
-    case "capability-unconfirmed":
-      return SYNC_UNCONFIRMED_TEXT;
-    case "no-sync-phase":
-      return "当前没有可由同步通道接管的阶段";
-    default:
-      return typeof phase?.reasonText === "string" && phase.reasonText ? phase.reasonText : "原因未知，见同步通道、注册与授权状态";
-  }
+/** 阶段原因：已知 reason 代码与后端共用 shared phaseReasonText；只有未知代码才退回 runtime 的 reasonText。 */
+function phaseReasonLabel(phaseName, phase, runtime) {
+  const text = phaseReasonText(phaseName, phase?.reason, runtime?.postExecuteRegistered === true);
+  if (typeof text === "string" && text) return text;
+  return typeof phase?.reasonText === "string" && phase.reasonText ? phase.reasonText : "原因未知，见同步通道、注册与授权状态";
 }
 
 /** 一个阶段的展示行：阶段各自判定，不能把一个阶段退后台说成全部后台。 */
@@ -81,7 +62,7 @@ function syncPhaseText(phaseName, runtime) {
     return `${label}：同步生效（最终答复前审阅并同次修订，${hostRoundText(runtime)}）`;
   }
   const status = PHASE_STATUS_LABELS[phase.status] || "状态未知";
-  return `${label}：${status}（${phaseReasonLabel(phaseName, phase)}）`;
+  return `${label}：${status}（${phaseReasonLabel(phaseName, phase, runtime)}）`;
 }
 
 /** runtime 只用于展示，不写回 config，也不包含在任何 POST patch 中。 */
