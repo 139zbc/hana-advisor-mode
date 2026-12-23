@@ -131,12 +131,15 @@ function formatLastResults(lastResults) {
   return `最近结构化结果：定期 ${label("review")}｜交付 ${label("delivery")}｜咨询 ${label("consult")}`;
 }
 
-/** 送审结论一行：与模型结果分开展示；旧记录缺值显示「历史未记录」。 */
+/** 送审结论一行：与模型结果分开展示；空项用 —，不签发结论的 kind 用「不适用」，旧 delivery 缺字段用「历史未记录」。 */
 function formatDecisions(lastResults) {
   if (!lastResults || typeof lastResults !== "object") return "";
   const label = (kind) => {
     const item = lastResults[kind];
-    if (!item || typeof item.decisionStatus !== "string" || !item.decisionStatus) return "历史未记录";
+    if (!item) return "—";
+    if (typeof item.decisionStatus !== "string" || !item.decisionStatus) {
+      return kind === "delivery" ? "历史未记录" : "不适用";
+    }
     const head = DECISION_LABELS[item.decisionStatus] || item.decisionStatus;
     const detail = item.decisionReason ? DECISION_REASON_LABELS[item.decisionReason] || item.decisionReason : "";
     return `${head}${detail ? `（${detail}）` : ""}`;

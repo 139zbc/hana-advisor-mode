@@ -34,6 +34,10 @@ function hostRoundText(runtime) {
     const limit = runtime?.syncOptions && typeof runtime.syncOptions.maxRevisions === "number" ? runtime.syncOptions.maxRevisions : 2;
     return `原生通道宿主最多 ${limit} 轮`;
   }
+  const policy = runtime?.hostPolicy;
+  if (policy?.valid === true && Number.isFinite(policy.maxRevisions) && policy.maxRevisions >= 1) {
+    return `宿主最多 ${policy.maxRevisions} 轮`;
+  }
   return "宿主最多 3 轮";
 }
 
@@ -326,6 +330,7 @@ function createDropdown(host, onChange) {
   button.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      if (!options.length) return;
       if (!open) {
         openMenu();
         return;

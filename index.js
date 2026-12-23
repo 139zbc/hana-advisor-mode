@@ -5,7 +5,7 @@ import { createUsageTracker } from "./lib/cost.js";
 import { createLifecycle, createRequestTracker, createWaitControl } from "./lib/lifecycle.js";
 import { createToolReconciler } from "./lib/tool-reconciler.js";
 import { createUiStatus } from "./lib/ui-status.js";
-import { createToggleRefresher, globalOffChanged } from "./lib/toggle-refresh.js";
+import { createToggleRefresher } from "./lib/toggle-refresh.js";
 import { createRpcMeter, formatRpcCounts } from "./lib/rpc-meter.js";
 import { registerCommands } from "./lib/commands.js";
 import { createSettingsBackend } from "./lib/settings-routes.js";
@@ -51,7 +51,7 @@ export default defineApp(async (sdk) => {
   const sessionEvents = { changed: null, evict: null };
   const control = createSessionControl(sdk, config, (record) => {
     sessionEvents.changed?.(record);
-  }, (pathKey) => pathKey ? state.snapshot().find((row) => pathKeyOf(row.sessionKey) === pathKey)?.sessionKey : null, {
+  }, (pathKey) => pathKey ? state.findKey((key) => pathKeyOf(key) === pathKey) : null, {
     maxSessions: 200,
     meter: rpcMeter,
     onEvict: (record) => {
@@ -72,16 +72,18 @@ export default defineApp(async (sdk) => {
 
   // 输入栏状态队列：等待状态 / 开关状态。
   const uiStatus = createUiStatus({ sdk, control, validateConfig, warn, reasonOf, meter: rpcMeter });
-  const { queueStatus, clearSessionWaiting, setInputStatus, refreshToggle, beginWaitingStatus } = uiStatus;
+  const { clearSessionWaiting, setInputStatus, refreshToggle, beginWaitingStatus } = uiStatus;
   sessionEvents.evict = (record) => uiStatus.clearOwners(record.id);
 
   /** Global off is authoritative immediately after its write succeeds; discard queued review payloads before any later re-enable. */
   const clearAllPendingReviews = () => {
+    let changed = false;
     for (const record of control.records()) {
       const st = state.peek(record.key);
       if (st) {
-        if (st.pendingAdvice) st.stats.dropped += 1;
-        if (st.pendingNotice) st.stats.dropped += 1;
+        if (st.pendingAdvice) { st.stats.dropped += 1; changed = true; }
+        if (st.pendingNotice) { st.stats.dropped += 1; changed = true; }
+        if (st.pendingAdvice || st.pendingNotice || st.nativeReviewDue || st.reviewOwner || st.deliveryOwner || st.reviewing || st.deliveryReviewing) changed = true;
         st.pendingAdvice = null;
         st.pendingNotice = null;
         st.nativeReviewDue = false;
@@ -93,6 +95,7 @@ export default defineApp(async (sdk) => {
       }
       clearSessionWaiting(record.id);
     }
+    if (changed) void store.save();
   }
 
 
@@ -194,8 +197,9 @@ export default defineApp(async (sdk) => {
 
   // 工具定义在 lib/advisor-tools.js（advisor 按需咨询工具 + advisor_image_probe 诊断工具）。
   const advisorTools = createAdvisorTools({
-    ...configDeps, ...stateDeps, ...obsDeps,
-    rejectSubagentCall, trackRequest, runAdvisor, buildAdvisorInput, rememberAdvice,
+    sdk, rpcMeter, config, control, state, warn, debug, info, applyToolWanted, validateConfig, keyFor,
+    readConfirmedConfig, rejectSubagentCall, trackRequest, runAdvisor, buildAdvisorInput, rememberAdvice,
+    structuredResult, recordAdvisorCall, recordPolicySkip,
   });
 
   /** advisor_image_probe 只有宿主提供正式 resources.stat/read 时才注册；单独对账，注册失败不影响 advisor。 */
@@ -312,7 +316,6 @@ export default defineApp(async (sdk) => {
   // 定时对账：设置变更没有任何推送，靠轮询把注册 / 注销对到当前介入方式；顺手按 TTL 刷新成本看板的账本。
   // 单轮先做一次 fresh 配置读取，全轮共享；只有全局配置语义变化或会话自身代际变化时才刷新输入栏开关，
   // 不对全部历史会话每 5 秒无差别发起 sessions.context / config.getAll / config.get / inputStatus.set。
-  let lastToggleCfg = null;
   let lastWindowRpc = rpcMeter.snapshot();
   let toolTickRunning = false;
   const toggleRefresher = createToggleRefresher({
@@ -331,10 +334,8 @@ export default defineApp(async (sdk) => {
         const cfg = await reconcileAdvisorTool();
         await refreshLedger();
         if (cfg?.debug) await info(`hana-advisor-mode rpc: window ${formatRpcCounts(windowCounts)}`);
-        // 输入栏开关文案只依赖全局 off/on：无关配置变化不触发批量刷新。
-        const offChanged = globalOffChanged(lastToggleCfg, cfg);
-        lastToggleCfg = cfg;
-        await toggleRefresher.refresh(control.records(), control.ticket(), cfg, offChanged);
+        // 全局配置暂态未确认（cfg=null）时不刷新、不覆写比较基准，避免全量重读与批量误淘汰。
+        if (cfg) await toggleRefresher.refresh(control.records(), control.ticket(), cfg);
       } catch (error) {
         await warn(`hana-advisor-mode: 定时对账失败：${reasonOf(error)}`);
       } finally {
