@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "hana-advisor-mode",
   "name": "顾问模式",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "entry": "index.js",
   "icon": "assets/icon.png",
   "minAppVersion": "1.6.69-beta",
