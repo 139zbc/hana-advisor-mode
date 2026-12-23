@@ -1313,19 +1313,23 @@ export default defineApp(async (sdk) => {
     advisorTool.setWanted(ondemand);
     probeTool.setWanted(ondemand && probeSupported);
   }
-  /** 按配置对齐工具可见性并异步对账（配置变化后各钩子/接口共用的入口）。 */
+  /** 按配置对齐工具可见性并异步对账（配置变化后各钩子/接口共用的入口，不等对账完成）。 */
   function applyToolWanted(cfg) {
     setToolWanted(cfg);
     void syncAdvisorTool();
     void syncProbeTool();
   }
+  /** 按配置对齐工具可见性并等两轮对账完成（5 秒定时对账、设置页保存等需要 await 的调用方共用）。 */
+  async function applyToolWantedAsync(cfg) {
+    setToolWanted(cfg);
+    await syncAdvisorTool();
+    await syncProbeTool();
+  }
 
   /** 重读设置（跳过缓存）后对一次工具可见性；返回已确认的配置（未确认时为 null）。 */
   async function reconcileAdvisorTool() {
     const cfg = await config.read({ fresh: true });
-    setToolWanted(validateConfig(cfg) ? cfg : null);
-    await syncAdvisorTool();
-    await syncProbeTool();
+    await applyToolWantedAsync(validateConfig(cfg) ? cfg : null);
     if (validateConfig(cfg)) {
       await runtimeHooks.syncRegistrations(cfg);
     }
@@ -1354,9 +1358,7 @@ export default defineApp(async (sdk) => {
       toolVisible: advisorTool.visible(),
     }),
     onConfigApplied: async (cfg) => {
-      setToolWanted(cfg);
-      await syncAdvisorTool();
-      await syncProbeTool();
+      await applyToolWantedAsync(cfg);
       if (validateConfig(cfg)) await runtimeHooks.syncRegistrations(cfg);
     },
     onModeOff: async () => {
@@ -1857,12 +1859,14 @@ export default defineApp(async (sdk) => {
           await log("hana-advisor-mode: 待发建议来自上一轮，已作废");
         } else {
           const adviceText = buildPatrolText(advice.text, { first: !st.notified });
-          st.notified = true;
-          st.stats.injected += 1;
+          // 先确认配置有效再改 notified / stats.injected：配置在日志 await 期间失效时不虚增统计、不注入。
+          if (!validateConfig(cfg)) return undefined;
           if (cfg.debug) {
             await logDebug(`hana-advisor-mode debug: tool=${toolName} appended=true count=${st.toolCount} every=${cfg.reviewEverySteps}`);
+            if (!validateConfig(cfg)) return undefined;
           }
-          if (!validateConfig(cfg)) return undefined;
+          st.notified = true;
+          st.stats.injected += 1;
           if (shape.kind === "array") {
             return { content: [...shape.parts, { type: "text", text: adviceText }] };
           }
