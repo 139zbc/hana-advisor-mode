@@ -53,6 +53,7 @@ import { createLifecycle, createWaitControl, outcomeReasonText } from "./lib/lif
 import { createToolReconciler } from "./lib/tool-reconciler.js";
 import { createCoalescedWriter } from "./lib/coalesced-writer.js";
 import { createUiStatus } from "./lib/ui-status.js";
+import { createRpcMeter, formatRpcCounts } from "./lib/rpc-meter.js";
 
 import { createSessionControl, pathKeyOf } from "./lib/session-control.js";
 
@@ -357,7 +358,9 @@ function syncWaitAbortReason(outcome) {
 }
 
 export default defineApp(async (sdk) => {
-  const config = createConfigReader(sdk);
+  /** RPC 计数（诊断用）：只在 cfg.debug 时输出摘要日志（5 秒窗口与单次按需咨询）。 */
+  const rpcMeter = createRpcMeter();
+  const config = createConfigReader(sdk, { meter: rpcMeter });
   const state = createSessionState();
   const gate = createConcurrencyGate(6);
   const usage = createUsageTracker();
@@ -394,6 +397,7 @@ export default defineApp(async (sdk) => {
     void disarmNativeAfterToolsReviewerIfIdle();
   }, (pathKey) => pathKey ? state.snapshot().find((row) => pathKeyOf(row.sessionKey) === pathKey)?.sessionKey : null, {
     maxSessions: 200,
+    meter: rpcMeter,
     onEvict: (record) => {
       uiStatus?.clearOwners(record.id);
     },
@@ -902,7 +906,7 @@ export default defineApp(async (sdk) => {
   const logDebug = (message) => writeLog("debug", message);
 
   // 输入栏状态队列依赖 log / validateConfig，在此创建；后续代码与钩子都通过这些别名使用。
-  uiStatus = createUiStatus({ sdk, control, validateConfig, log, reasonOf });
+  uiStatus = createUiStatus({ sdk, control, validateConfig, log, reasonOf, meter: rpcMeter });
   const { queueStatus, clearSessionWaiting, setInputStatus, refreshToggle, beginWaitingStatus } = uiStatus;
 
   /** 保存一次结构化审阅结果（含失败/取消/策略跳过），供统计、成本快照与状态展示。 */
@@ -1069,7 +1073,7 @@ export default defineApp(async (sdk) => {
         },
       },
       sessionPermission: { readOnly: true },
-      execute: async (args) => {
+      execute: (args) => rpcMeter.scoped(async (rpcScope) => {
         const startedAt = Date.now();
         const context = args?.context;
         if (!context?.sessionId && !context?.sessionPath) return textResult(`顾问暂不可用：无法定位会话。${KEEP_GOING}`);
@@ -1100,7 +1104,7 @@ export default defineApp(async (sdk) => {
         const turn = st.turn;
         // 工具执行上下文没有宿主 signal（bundled SDK 的 HanaPluginToolExecuteContextV2 无 signal 字段）：
         // 按需咨询拿不到宿主 Stop 信号；复用等待控制（不接宿主 signal），以总时限、插话轮询与会话取消中止整个请求。
-        const wait = createWaitControl({ sdk, invocation: null, sessionRef: { sessionId, sessionPath } });
+        const wait = createWaitControl({ sdk, invocation: null, sessionRef: { sessionId, sessionPath }, meter: rpcMeter });
         const lifecycle = createLifecycle({ deadlineMs: cfg.timeoutMs, signals: [wait.signal] });
         const untrack = trackRequest(sessionKey, lifecycle.controller);
         const stopPoll = () => wait.dispose();
@@ -1162,6 +1166,7 @@ export default defineApp(async (sdk) => {
           if (target.error) return fail("model_unavailable", target.error);
 
           const ref = { sessionId: cfg.control.record.id };
+          rpcMeter.hit("sessions.entries");
           const readStep = await lifecycle.guard(sdk.sessions.entries({ ...ref, scope: "all" }));
           if (readStep.aborted) return fail(readStep.outcome, outcomeReasonText(readStep.outcome, lifecycle.deadlineMs));
           if (readStep.error) return fail("unknown", `读取会话失败（${reasonOf(readStep.error)}）`);
@@ -1257,6 +1262,7 @@ export default defineApp(async (sdk) => {
               }
               let latest;
               try {
+                rpcMeter.hit("sessions.entries");
                 latest = await sdk.sessions.entries({ sessionId: cfg.control.record.id, scope: "all" });
               } catch {
                 return { ok: false, reason: "session-changed" };
@@ -1473,11 +1479,13 @@ export default defineApp(async (sdk) => {
             claim = null;
             releaseOwnAttempt(st, { turn, kind: "consult", contextHash, claim: own }, "unsettled-exit");
           }
+          // 单次咨询的 RPC 明细来自独立作用域：并发旁路（定时对账、别的咨询）不计入。
+          if (cfg.debug) await note(`hana-advisor-mode rpc: consult ${formatRpcCounts(rpcScope.snapshot())}`);
           stopPoll();
           untrack();
           lifecycle.dispose();
         }
-      },
+      }),
     };
   }
 
@@ -1897,6 +1905,7 @@ export default defineApp(async (sdk) => {
     let lastError;
     for (const ref of refs) {
       try {
+        rpcMeter.hit("sessions.entries");
         const { entries, leafId } = await sdk.sessions.entries({ ...ref, scope: "all" });
         return { entries, leafId };
       } catch (error) {
@@ -1927,7 +1936,7 @@ export default defineApp(async (sdk) => {
     const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
     // 统一生命周期：模型解析 + 读会话 + 顾问调用共用一个总时限；会话取消（新轮/关闭）可中止整个请求。
     // 后台定期审阅不接 callback 级 invocation.signal；复用等待控制（无宿主 signal）做插话轮询（pendingMessageCount）。
-    const wait = createWaitControl({ sdk, invocation: null, sessionRef: invocation.session });
+    const wait = createWaitControl({ sdk, invocation: null, sessionRef: invocation.session, meter: rpcMeter });
     const lifecycle = createLifecycle({ deadlineMs: cfg.timeoutMs, signals: [wait.signal] });
     const untrack = trackRequest(sessionKey, lifecycle.controller);
     const stopPoll = () => wait.dispose();
@@ -2178,6 +2187,7 @@ export default defineApp(async (sdk) => {
       const branch = analyzeDeliveryBranch(linearizeEntries(entries, leafId));
       if (branch.userCount !== advice.userCount || branch.requestKey !== advice.requestKey) return true;
       // 待发结果完成后用户可能已排队但尚未落盘：有排队消息直接作废；查询失败或 pendingMessageCount 不是数字 0 也 fail-closed。
+      rpcMeter.hit("sessions.context");
       const status = await sdk.sessions.context({
         ...(session?.sessionPath ? { sessionPath: session.sessionPath } : { sessionId: session?.sessionId }),
         scope: "all",
@@ -2362,7 +2372,7 @@ export default defineApp(async (sdk) => {
     const turn = st.turn;
     // 统一请求生命周期：读会话、解析模型与顾问调用都在同一个总时限内；会话取消可中止整个请求。
     // 不接 callback 级 invocation.signal；复用等待控制（无宿主 signal）做插话轮询。
-    const wait = createWaitControl({ sdk, invocation: null, sessionRef: session });
+    const wait = createWaitControl({ sdk, invocation: null, sessionRef: session, meter: rpcMeter });
     const lifecycle = createLifecycle({ deadlineMs: cfg.timeoutMs, signals: [wait.signal] });
     const untrack = sessionKey ? trackRequest(sessionKey, lifecycle.controller) : () => {};
     const stopPoll = () => wait.dispose();
@@ -2586,6 +2596,7 @@ export default defineApp(async (sdk) => {
         }
 
         // 会话不空闲时不送：流式中 send-custom 会被排成 followUp 进当前回合，新消息会起新回合，都不是「让主模型修订刚给出的答复」。
+        rpcMeter.hit("sessions.context");
         const statusStep = await lifecycle.guard(
           sdk.sessions.context({
             ...(session.sessionPath ? { sessionPath: session.sessionPath } : { sessionId: session.sessionId }),
@@ -2992,7 +3003,7 @@ export default defineApp(async (sdk) => {
     const effectiveTimeoutMs = hookBudget.remainingMs;
     const effectiveCfg = { ...cfg, timeoutMs: effectiveTimeoutMs };
     const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
-    const wait = createWaitControl({ sdk, invocation, sessionRef });
+    const wait = createWaitControl({ sdk, invocation, sessionRef, meter: rpcMeter });
     const untrack = trackRequest(key, wait.controller);
     // 统一生命周期：宿主 signal / 插话轮询（wait.signal）、设置关闭取消与总时限共同约束解析、读会话与调用。
     const lifecycle = createLifecycle({ deadlineMs: effectiveTimeoutMs, signals: [wait.signal] });
@@ -3308,7 +3319,7 @@ export default defineApp(async (sdk) => {
     const effectiveCfg = { ...cfg, timeoutMs: effectiveTimeoutMs };
     const targetModel = (target) => (target && target.model ? `${target.provider}/${target.model}` : "");
     // 先建等待控制与统一生命周期，再读会话：宿主停止/插话、设置关闭与总时限都覆盖读会话、模型解析与调用。
-    const wait = createWaitControl({ sdk, invocation, sessionRef });
+    const wait = createWaitControl({ sdk, invocation, sessionRef, meter: rpcMeter });
     const untrack = trackRequest(key, wait.controller);
     const lifecycle = createLifecycle({ deadlineMs: effectiveTimeoutMs, signals: [wait.signal] });
     let clearWaiting = null;
@@ -4031,11 +4042,16 @@ export default defineApp(async (sdk) => {
   // 单轮先做一次 fresh 配置读取，全轮共享；只有全局配置语义变化或会话自身代际变化时才刷新输入栏开关，
   // 不对全部历史会话每 5 秒无差别发起 sessions.context / config.getAll / config.get / inputStatus.set。
   let lastToggleGlobalCfg = null;
+  let lastWindowRpc = rpcMeter.snapshot();
   const toolTimer = setInterval(() => {
     void (async () => {
       try {
+        // 只累加不变量：窗口计数用差值（不重置累计，避免与进行中的按需咨询行互相干扰）。
+        const windowCounts = rpcMeter.since(lastWindowRpc);
+        lastWindowRpc = rpcMeter.snapshot();
         const cfg = await reconcileAdvisorTool();
         await refreshLedger();
+        if (cfg?.debug) await note(`hana-advisor-mode rpc: window ${formatRpcCounts(windowCounts)}`);
         const globalChanged = cfg !== lastToggleGlobalCfg;
         lastToggleGlobalCfg = cfg;
         const ticket = control.ticket();
