@@ -56,6 +56,7 @@ import { registerCommands } from "./lib/commands.js";
 import { createSettingsBackend } from "./lib/settings-routes.js";
 import { LEGACY_REVIEW_WORDS, NATIVE_REVIEW_WORDS, createRuntimeHooks } from "./lib/runtime-hooks.js";
 import { applyOutcomeFailureStats, createReviewRunner, normalizeAdvisorOutcome } from "./lib/review-runner.js";
+import { onDemandToolBudget } from "./lib/tool-budget.js";
 
 import { createSessionControl, pathKeyOf } from "./lib/session-control.js";
 
@@ -842,8 +843,14 @@ export default defineApp(async (sdk) => {
         const turn = st.turn;
         // 工具执行上下文没有宿主 signal（bundled SDK 的 HanaPluginToolExecuteContextV2 无 signal 字段）：
         // 按需咨询拿不到宿主 Stop 信号；复用等待控制（不接宿主 signal），以总时限、插话轮询与会话取消中止整个请求。
+        // 按需工具套宿主回包预算（30000 - 4000 = 26000ms，从工具起点算，含前置准备）：
+        // 设置里的顾问超时（cfg.timeoutMs）仍是模型业务超时，两者取小；后台定期审阅不套这个预算。
+        const toolBudget = onDemandToolBudget({ cfgTimeoutMs: cfg.timeoutMs, startedAt });
+        const toolTimeoutMs = toolBudget.timeoutMs;
+        const toolReturnBy = toolBudget.returnBy;
+        const toolCfg = toolTimeoutMs === cfg.timeoutMs ? cfg : { ...cfg, timeoutMs: toolTimeoutMs };
         const wait = createWaitControl({ sdk, invocation: null, sessionRef: { sessionId, sessionPath }, meter: rpcMeter });
-        const lifecycle = createLifecycle({ deadlineMs: cfg.timeoutMs, signals: [wait.signal] });
+        const lifecycle = createLifecycle({ deadlineMs: toolTimeoutMs, signals: [wait.signal] });
         const untrack = trackRequest(sessionKey, lifecycle.controller);
         const stopPoll = () => wait.dispose();
         let claim = null;
@@ -872,7 +879,10 @@ export default defineApp(async (sdk) => {
           recordAdvisorCall("consult", record, outcome, { persist: false });
           structuredResult(st, "consult", { outcome, elapsedMs: record.elapsedMs, model: record.model || "", error: reason, budget }, turn);
           void store.save();
-          await log(`hana-advisor-mode: 按需咨询失败（${outcome}）：${reason}`);
+          const failureLine = `hana-advisor-mode: 按需咨询失败（${outcome}）：${reason}`;
+          // 失败路径也在硬预算内：超过回包时刻后日志只转后台发送，不再阻塞工具返回。
+          if (Date.now() < toolReturnBy) await log(failureLine);
+          else void log(failureLine);
           // 失败原因可能带提供方/宿主错误文本（不可信）：正文按源正文转义，避免伪造转录标签；details 保留原文供排障。
           return textResult(`顾问暂不可用：${escapeQuotedText(reason)}。${KEEP_GOING}`, { error: reason, outcome, elapsedMs: record.elapsedMs, ...(budget ? { budget } : {}) });
         };
@@ -1098,7 +1108,7 @@ export default defineApp(async (sdk) => {
           result = await runAdvisor({
             st, phase: "按需咨询",
             target,
-            cfg,
+            cfg: toolCfg,
             systemPrompt: input.systemPrompt,
             prompt: projection.text,
             images: input.images,
@@ -1121,9 +1131,11 @@ export default defineApp(async (sdk) => {
             return fail(outcome, lateOutcome ? outcomeReasonText(outcome, lifecycle.deadlineMs) : failureText(outcome, result), result, budget);
           }
 
-          // 先写卡片快照，再在提交前复查轮次/信号：存储等待期间换轮或中止时，迟到建议不返回给主模型。
+          // 先写卡片快照（限时等待），再在提交前复查轮次/信号：存储等待期间换轮或非超时中止时，迟到建议不返回给主模型。
+          // 建议已拿到：限时等保存；若等待达到工具回包预算（timed_out），guard 不取消底层写入，卡片在后台继续保存，
+          // 本次先把建议正文返回主模型，不让存储写入阻塞工具回包。
           // 按需咨询不是终稿审阅：没有待审终稿，也不签发回执，不记录送审结论；统计里用结局标签。
-          saved = await rememberAdvice({
+          const saveStep = await lifecycle.guard(rememberAdvice({
             sessionId,
             text: result.text,
             model: result.model,
@@ -1134,14 +1146,22 @@ export default defineApp(async (sdk) => {
               coverage: projection.coverage,
               images: input.imagesCoverage,
             },
-          });
+          }));
+          if (saveStep.aborted && saveStep.outcome !== "timed_out") {
+            // 用户新一轮/取消/配置变更中止：建议作废（沿用原语义）。
+            const abortedAfterSave = saveStep.outcome;
+            finishClaim(abortedAfterSave, outcomeReasonText(abortedAfterSave, lifecycle.deadlineMs));
+            return fail(abortedAfterSave, outcomeReasonText(abortedAfterSave, lifecycle.deadlineMs), result, budget);
+          }
+          if (saveStep.error) throw saveStep.error;
           if (!validateConfig(cfg)) return textResult(`顾问设置已变更，本次顾问调用取消，建议作废。${KEEP_GOING}`);
-          const lateAfterStorage = lifecycle.aborted() ? lifecycle.outcome() : st.turn !== turn ? "steered" : null;
+          const lateAfterStorage = st.turn !== turn ? "steered" : null;
           const finalOutcome = lateAfterStorage || outcome;
           finishClaim(finalOutcome, lateAfterStorage ? outcomeReasonText(finalOutcome, lifecycle.deadlineMs) : null);
           if (lateAfterStorage) {
             return fail(finalOutcome, outcomeReasonText(finalOutcome, lifecycle.deadlineMs), result, budget);
           }
+          saved = saveStep.aborted ? null : (saveStep.value ?? null);
 
           st.stats.consults += 1;
           st.stats.lastAt = Date.now();
@@ -1219,7 +1239,12 @@ export default defineApp(async (sdk) => {
             releaseOwnAttempt(st, { turn, kind: "consult", contextHash, claim: own }, "unsettled-exit");
           }
           // 单次咨询的 RPC 明细来自独立作用域：并发旁路（定时对账、别的咨询）不计入。
-          if (cfg.debug) await note(`hana-advisor-mode rpc: consult ${formatRpcCounts(rpcScope.snapshot())}`);
+          // 已过硬回包时刻后只转后台发送，不再阻塞工具返回（return 会等 finally 里的 await）。
+          if (cfg.debug) {
+            const rpcLine = `hana-advisor-mode rpc: consult ${formatRpcCounts(rpcScope.snapshot())}`;
+            if (Date.now() < toolReturnBy) await note(rpcLine);
+            else void note(rpcLine);
+          }
           stopPoll();
           untrack();
           lifecycle.dispose();
