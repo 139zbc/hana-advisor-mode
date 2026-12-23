@@ -1228,6 +1228,7 @@ export default defineApp(async (sdk) => {
               confirmConfig: (session, tk) => readConfirmedConfig("advisor", session, tk),
               turnOf: (current) => state.peek(keyFor(current))?.turn ?? 0,
               expectedFingerprint: initialFingerprint,
+              meter: rpcMeter,
             }));
             if (prepStep.aborted) {
               const abortedOutcome = prepStep.outcome;
@@ -1517,6 +1518,7 @@ export default defineApp(async (sdk) => {
           onConfigConfirmed: (cfg) => {
             applyToolWanted(cfg);
           },
+          meter: rpcMeter,
         });
       },
     };
