@@ -46,7 +46,7 @@ export default defineApp(async (sdk) => {
   const trackRequest = (sessionKey, controller) => requestTracker.track(sessionKey, controller);
   const cancelSessionRequests = (sessionKey, outcome = "steered") => requestTracker.cancelSession(sessionKey, outcome);
   const cancelAllRequests = (outcome = "cancelled") => requestTracker.cancelAll(outcome);
-  /** 输入栏状态队列（等待状态 / 开关状态）；在 log 与 validateConfig 定义后创建，见 createUiStatus 赋值处。 */
+  /** 输入栏状态队列（等待状态 / 开关状态）；在 warn/info/debug 与 validateConfig 定义后创建，见 createUiStatus 赋值处。 */
   let uiStatus = null;
   const control = createSessionControl(sdk, config, (record) => {
     cancelSessionRequests(record.key, "cancelled");
@@ -86,7 +86,7 @@ export default defineApp(async (sdk) => {
   const controlStale = (cfg) => control.stale(cfg);
   const keyFor = (cfg) => cfg?.control?.record.key;
   const disabledResult = () => ({ action: "pass" });
-  // 同步审阅通道/原生注册状态与能力探测在 lib/runtime-hooks.js（runtimeHooks 在 log 定义后创建）。
+  // 同步审阅通道/原生注册状态与能力探测在 lib/runtime-hooks.js（runtimeHooks 在日志写入器定义后创建）。
   /** 同步审阅路径共享的可变状态：最近生效的预算来源与宿主策略声明（lib/sync-review.js 写入，设置页 runtimeView 读取）。 */
   const runtimeState = {
     lastBudgetSource: null,
@@ -142,7 +142,7 @@ export default defineApp(async (sdk) => {
   });
   const resolveReviewRuntime = (cfg) => runtimeHooks.resolveReviewRuntime(cfg);
 
-  // 输入栏状态队列依赖 log / validateConfig，在此创建；后续代码与钩子都通过这些别名使用。
+  // 输入栏状态队列依赖 warn / validateConfig，在此创建；后续代码与钩子都通过这些别名使用。
   uiStatus = createUiStatus({ sdk, control, validateConfig, warn, reasonOf, meter: rpcMeter });
   const { queueStatus, clearSessionWaiting, setInputStatus, refreshToggle, beginWaitingStatus } = uiStatus;
 
@@ -155,7 +155,7 @@ export default defineApp(async (sdk) => {
   const runner = createReviewRunner({ gate, store, sdk, meter: rpcMeter, createWaitControl, createLifecycle, trackRequest });
   // 后台审阅流程（lib/review-flows.js）：startReview/handlePostExecute/startDeliveryReview/handlePostAssistant 等。
   const reviewFlows = createReviewFlows({
-    sdk, config, rpcMeter, state, store, runner, runtimeHooks, warn, debug, keyFor, validateConfig,
+    sdk, config, rpcMeter, state, store, runner, runtimeHooks, warn, info, debug, keyFor, validateConfig,
     readConfirmedConfig, readSessionEntries, applyToolWanted, resolveReviewRuntime, runAdvisor, buildAdvisorInput,
     structuredResult, recordAdvisorCall, recordPolicySkip,
     DELIVERY_FOCUS, DELIVERY_MAX_REVIEWS, DELIVERY_RETRY_BACKOFF_MS,
@@ -163,7 +163,7 @@ export default defineApp(async (sdk) => {
 
   // 同步审阅路径（lib/sync-review.js）：同步定期/交付钩子、换轮归零与原生回调包装。
   const syncReview = createSyncReview({
-    sdk, config, rpcMeter, state, store, gate, control, warn, debug, keyFor, validateConfig, controlStale, disabledResult,
+    sdk, config, rpcMeter, state, store, gate, control, warn, info, debug, keyFor, validateConfig, controlStale, disabledResult,
     readConfirmedConfig, configChangedResult, invalidConfigHookResult, applyToolWanted, resolveReviewRuntime, reconcileAdvisorTool, readSessionEntries,
     runAdvisor, buildAdvisorInput, structuredResult, recordAdvisorCall, recordPolicySkip, trackRequest, cancelSessionRequests,
     beginWaitingStatus, setInputStatus, refreshToggle, runtimeHooks, runtimeState,
@@ -262,7 +262,7 @@ export default defineApp(async (sdk) => {
       clearAllPendingReviews();
       return cancelled;
     },
-    warn,
+    warn, info,
   });
   await settingsBackend.registerSettingsRoutes();
 
@@ -328,5 +328,5 @@ export default defineApp(async (sdk) => {
 
   // 输入栏状态空闲时隐藏：新会话 / 下一轮开始时在 before-start 里隐藏（以及每次等待结束后）；
   // 没来得及隐藏的会话显示清单里的静态文案「顾问待命」。
-  await sdk.logger.info("hana-advisor-mode loaded");
+  await info("hana-advisor-mode loaded");
 });
