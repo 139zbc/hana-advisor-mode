@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { defineApp } from "./sdk/app-contract/server-client.js";
 import { askAdvisor, isAnsweredOutcome, isFailureOutcome } from "./lib/advisor.js";
-import { createConfigReader, NATIVE_REVIEW_CONTENT_MAX, NATIVE_REVIEW_MAX_REVISIONS, normalizeReviewPolicy, reasonOf, resolveHookBudget } from "./lib/config.js";
+import { createConfigReader, NATIVE_REVIEW_MAX_REVISIONS, normalizeReviewPolicy, reasonOf, resolveHookBudget } from "./lib/config.js";
 import {
   analyzeDeliveryBranch,
   assistantTextOf,
@@ -40,14 +40,11 @@ import {
   describeTokenBudget,
   evaluateTokenBudget,
   fingerprintRequest,
-  releaseReviewAttempt,
-  settleReviewAttempt,
   skipReasonLabel,
 } from "./lib/review-policy.js";
 import { createStatsStore } from "./lib/stats-store.js";
 import { escapeQuotedText } from "./lib/quote-escape.js";
-import { safeSlice } from "./lib/text.js";
-import { createLifecycle, createWaitControl, outcomeReasonText } from "./lib/lifecycle.js";
+import { createLifecycle, createRequestTracker, createWaitControl, outcomeReasonText } from "./lib/lifecycle.js";
 import { createToolReconciler } from "./lib/tool-reconciler.js";
 import { createCoalescedWriter } from "./lib/coalesced-writer.js";
 import { createUiStatus } from "./lib/ui-status.js";
@@ -57,6 +54,23 @@ import { createSettingsBackend } from "./lib/settings-routes.js";
 import { LEGACY_REVIEW_WORDS, NATIVE_REVIEW_WORDS, createRuntimeHooks } from "./lib/runtime-hooks.js";
 import { applyOutcomeFailureStats, createReviewRunner, normalizeAdvisorOutcome } from "./lib/review-runner.js";
 import { onDemandToolBudget } from "./lib/tool-budget.js";
+import { NO_HOST_POLICY, nativeAfterToolsInvocation, nativeBeforeDeliveryInvocation, toNativeReviewResult } from "./lib/native-review.js";
+import {
+  KEEP_GOING,
+  SUBAGENT_REJECT_TEXT,
+  contentShape,
+  escapeAdvisorBody,
+  failureText,
+  isOwnToolInvocation,
+  isSubagentSession,
+  modelSupportsVision,
+  releaseOwnAttempt,
+  settleOwnAttempt,
+  shapeName,
+  syncWaitAbortReason,
+  textResult,
+  toolResultMessage,
+} from "./lib/review-helpers.js";
 
 import { createSessionControl, pathKeyOf } from "./lib/session-control.js";
 
@@ -101,232 +115,6 @@ const TOOL_DESCRIPTION = [
   "子代理与 workflow 子会话不使用顾问模式：宿主工具目录全宿主共享，无法按会话注销本工具，但子代理调用会在执行入口被拒绝，不读取设置、不记录统计、不请求模型。",
 ].join("\n");
 
-const KEEP_GOING = "继续按你的判断推进。";
-/** 子代理（subagent-sessions / workflow-sessions）调用本 App 工具时的统一拒绝文案，不泄露内部细节。 */
-const SUBAGENT_REJECT_TEXT = "子代理会话不使用顾问模式，本次调用已拒绝：未读取设置、未记录统计、未请求模型。";
-
-function textResult(text, details) {
-  return { content: [{ type: "text", text }], ...(details ? { details } : {}) };
-}
-
-/** content 的两种合法形状：部件数组或字符串。其他形状返回 null。 */
-function contentShape(content) {
-  if (typeof content === "string") return { kind: "string", text: content };
-  if (Array.isArray(content)) return { kind: "array", parts: content.slice() };
-  return null;
-}
-
-function shapeName(content) {
-  if (content === null) return "null";
-  if (Array.isArray(content)) return "array";
-  return typeof content;
-}
-
-/** 把这次还没落盘的工具结果补进送审投影。 */
-function toolResultMessage(invocation) {
-  return {
-    role: "toolResult",
-    toolName: typeof invocation?.toolName === "string" && invocation.toolName ? invocation.toolName : "?",
-    isError: invocation?.isError === true,
-    content: invocation?.content,
-  };
-}
-
-/** 主模型经 tool_call 调本 App 的 advisor 工具时，外层工具名是 tool_call，详情里带 bridgedTool。 */
-function isOwnToolInvocation(invocation) {
-  if (invocation?.toolName === "advisor" || invocation?.toolName === "advisorToggle" || invocation?.toolName === IMAGE_PROBE_TOOL_NAME) return true;
-  const bridged = invocation?.details?.bridgedTool;
-  return Boolean(bridged && typeof bridged === "object" && bridged.server === APP_ID);
-}
-
-/** 原生通道不声明 reviewPolicy；用它统一 lastHostPolicy 与预算分支。 */
-const NO_HOST_POLICY = Object.freeze({ declared: false, valid: false, policy: null, error: null });
-
-/** 原生审阅载荷的会话身份：直接给 sessionId（会话清单里的 sess_ id）与 sessionPath，没有 session 对象。 */
-function nativeSessionRef(invocation) {
-  const sessionId = typeof invocation?.sessionId === "string" && invocation.sessionId ? invocation.sessionId : null;
-  const sessionPath = typeof invocation?.sessionPath === "string" && invocation.sessionPath ? invocation.sessionPath : null;
-  if (!sessionId && !sessionPath) return null;
-  return { sessionId, sessionPath };
-}
-
-function nativeRoundOf(invocation) {
-  const revision = invocation?.revision;
-  return Number.isInteger(revision) && revision >= 0 ? revision : 0;
-}
-
-/**
- * 原生 toolResults 是扁平的 { toolCallId, toolName, text, isError }，不是 Pi 的 toolResult 消息（没有 content parts、
- * 没有 details）。这里转成现有投影与 withTurnMessages 认识的形状，text 放进单个 text 块。
- * 代价：桥接的 tool_call（details.bridgedTool）无法与普通工具区分，本 App 的 advisor 桥接调用在原生通道下会计数。
- */
-function nativeToolResultMessage(row) {
-  const toolName = typeof row?.toolName === "string" && row.toolName ? row.toolName : "?";
-  const text = typeof row?.text === "string" ? row.text : "";
-  return {
-    role: "toolResult",
-    toolName,
-    ...(typeof row?.toolCallId === "string" && row.toolCallId ? { toolCallId: row.toolCallId } : {}),
-    isError: row?.isError === true,
-    content: [{ type: "text", text }],
-  };
-}
-
-/**
- * 宿主 RUr.decide 把调用数据摊平在顶层：`{ toolResults, sessionId, runId, reviewId, revision, deadlineMs, signal }`
- * 或 `{ answer, sessionId, ... }`，并没有 `input` 包层（计划文档里写的 `input.toolResults` 与 1.6.75 实现不符）。
- * 这里以顶层字段为准，同时兼容 `input.*` 包层。
- */
-function nativeReviewInput(invocation) {
-  const input = invocation?.input && typeof invocation.input === "object" ? invocation.input : null;
-  return {
-    toolResults: Array.isArray(invocation?.toolResults)
-      ? invocation.toolResults
-      : Array.isArray(input?.toolResults)
-        ? input.toolResults
-        : [],
-    answer:
-      typeof invocation?.answer === "string"
-        ? invocation.answer
-        : typeof input?.answer === "string"
-          ? input.answer
-          : "",
-  };
-}
-
-/** 原生 agent/review-after-tools 载荷 → 内部统一同步请求（旧通道字段形状，加 source 标记）。 */
-function nativeAfterToolsInvocation(invocation) {
-  const session = nativeSessionRef(invocation);
-  if (!session) return null;
-  const rows = nativeReviewInput(invocation).toolResults;
-  return {
-    session,
-    toolResults: rows.map(nativeToolResultMessage),
-    message: null,
-    round: nativeRoundOf(invocation),
-    deadlineMs: Number.isFinite(invocation?.deadlineMs) ? invocation.deadlineMs : null,
-    signal: invocation?.signal ?? null,
-    source: "native",
-  };
-}
-
-/** 原生 agent/review-before-delivery 载荷 → 内部统一同步请求；answer 包成现有逻辑认识的 assistant 消息。 */
-function nativeBeforeDeliveryInvocation(invocation) {
-  const session = nativeSessionRef(invocation);
-  if (!session) return null;
-  const answer = nativeReviewInput(invocation).answer;
-  if (!answer.trim()) return null;
-  return {
-    session,
-    toolResults: [],
-    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: answer }] },
-    round: nativeRoundOf(invocation),
-    deadlineMs: Number.isFinite(invocation?.deadlineMs) ? invocation.deadlineMs : null,
-    signal: invocation?.signal ?? null,
-    source: "native",
-  };
-}
-
-/** 裁剪原生审阅正文到宿主上限（16384 个 UTF-16 码元），不切断代理对。 */
-function clipNativeReviewContent(raw) {
-  const text = typeof raw === "string" ? raw : "";
-  if (!text.trim()) return "";
-  if (text.length <= NATIVE_REVIEW_CONTENT_MAX) return text;
-  const marker = "\n[顾问建议过长，已按宿主 16384 码元上限截断]";
-  const cut = Math.max(0, NATIVE_REVIEW_CONTENT_MAX - marker.length);
-  return `${safeSlice(text, cut)}${marker}`;
-}
-
-/**
- * 内部同步结果 → 宿主原生审阅结果。
- * 原生宿主只认 pass / append（after-tools）/ revise（before-delivery）；content 非空且 ≤ 16384 码元，
- * display 只能是 hidden / visible / collapsed。fail / cancel / undefined 一律返回 undefined，
- * 让宿主记为未通过（skipped 或 cancelled），不冒充 pass，也不把 entries 泄露给宿主。
- */
-function toNativeReviewResult(result, phase) {
-  if (!result || typeof result !== "object") return undefined;
-  if (result.action === "pass") return { action: "pass" };
-  const expected = phase === "delivery" ? "revise" : "append";
-  if (result.action !== expected) return undefined;
-  const entry = Array.isArray(result.entries) ? result.entries[0] : null;
-  const content = clipNativeReviewContent(typeof entry?.content === "string" ? entry.content : "");
-  if (!content) return undefined;
-  return { action: expected, content, display: entry?.display === false ? "hidden" : "visible" };
-}
-
-/**
- * 钩子只给 { sessionId, sessionPath }，没有会话类型标志。宿主把主会话和 session 工具的子对话都写在
- * agents/<agent>/sessions/ 下，agent 工具的子代理写在 agents/<agent>/subagent-sessions/ 下，
- * workflow 子代理写在 agents/<agent>/workflow-sessions/ 下（宿主清单里三者分别记为
- * domain: desktop / subagent / subagent）。所以按路径里有没有这两段来区分。
- * 拿不到路径时按主会话处理。
- */
-function isSubagentSession(sessionPath) {
-  if (typeof sessionPath !== "string" || !sessionPath) return false;
-  return /(^|[\\/])(subagent-sessions|workflow-sessions)([\\/]|$)/i.test(sessionPath);
-}
-
-/** 模型目录的 input 是否声明支持图片；不在代码里硬编码模型名单。 */
-function modelSupportsVision(modelInfo) {
-  return Boolean(modelInfo && Array.isArray(modelInfo.input) && modelInfo.input.includes("image"));
-}
-
-function failureText(outcome, settlement) {
-  if (outcome === "timed_out") return settlement?.error || "顾问超时";
-  if (outcome === "cancelled") return settlement?.error || "顾问请求被取消";
-  if (outcome === "steered") return settlement?.error || "顾问请求被用户新消息打断";
-  if (outcome === "context_overflow") return `对话超出顾问模型上下文窗口（${settlement?.error || "context_overflow"}）`;
-  if (outcome === "model_unavailable") return settlement?.error || "顾问模型不可用";
-  return settlement?.error || "顾问调用失败";
-}
-
-function sessionKeyOf(session) {
-  if (!session) return null;
-  return session.sessionPath || session.sessionId || null;
-}
-
-/**
- * 顾问正文按不可信源正文转义；但 askAdvisor 附在截断正文末尾的固定标记由本应用生成，
- * 单独拆出来保留 ASCII，不把应用标记也转成全角。
- */
-const TRUNCATED_MARKER = "\n\n[顾问回复达到输出上限，已截断]";
-function escapeAdvisorBody(text) {
-  const raw = String(text ?? "");
-  if (raw.endsWith(TRUNCATED_MARKER)) {
-    return `${escapeQuotedText(raw.slice(0, raw.length - TRUNCATED_MARKER.length))}${TRUNCATED_MARKER}`;
-  }
-  return escapeQuotedText(raw);
-}
-
-/** 生命周期中止时的可读原因由 lib/lifecycle.js 的 outcomeReasonText 提供（与 askAdvisor 同一文案）。 */
-
-/**
- * 结算本次策略尝试：必须带回本次 decideReviewAttempt 返回的 claim。
- * 旧轮、已结算/释放、或同 key 重入后新占用的 pending 因 claim 不匹配不会被改动。
- */
-function settleOwnAttempt(st, { turn, kind, contextHash, claim }, outcome, error = null) {
-  if (!claim) return { settled: false, status: "unclaimed" };
-  return settleReviewAttempt(st.policy, { turn, kind, contextHash, claim, outcome, error });
-}
-
-/** 发起后未真正调用模型（配置失效、早退、调用前异常）：按取消退回，不消耗尝试次数，同样只认自己的 claim。 */
-function releaseOwnAttempt(st, { turn, kind, contextHash, claim }, error = null) {
-  if (!claim) return { settled: false, status: "unclaimed" };
-  return releaseReviewAttempt(st.policy, { turn, kind, contextHash, claim, error });
-}
-
-/**
- * 同步钩子等待被中止时的原因。
- * steered 来自插话轮询（pendingMessageCount > 0），可以明确说用户插话；
- * 宿主的 invocation.signal 是 callback 级的（取消、权限撤销/停用、超时都会 abort，接口无法区分），
- * 所以只写「宿主取消等待」，不冒充用户 Stop，也不把钩子正常回包的清理当成取消（后台路径不接这个 signal）。
- */
-function syncWaitAbortReason(outcome) {
-  if (outcome === "steered") return "等待期间用户插话（检测到排队消息）";
-  if (outcome === "cancelled") return "等待回调被宿主取消（停止、权限变更或超时，接口无法区分）";
-  return "等待被取消";
-}
-
 export default defineApp(async (sdk) => {
   /** RPC 计数（诊断用）：只在 cfg.debug 时输出摘要日志（5 秒窗口与单次按需咨询）。 */
   const rpcMeter = createRpcMeter();
@@ -334,8 +122,11 @@ export default defineApp(async (sdk) => {
   const state = createSessionState();
   const gate = createConcurrencyGate(6);
   const usage = createUsageTracker();
-  /** 在途顾问请求：按会话键保存请求级 AbortController，换轮时取消旧请求（不绑定已返回钩子的生命周期 signal）。 */
-  const activeRequests = new Map();
+  /** 在途顾问请求登记/取消在 lib/lifecycle.js（createRequestTracker）；这里保留同名薄别名供各路径调用。 */
+  const requestTracker = createRequestTracker();
+  const trackRequest = (sessionKey, controller) => requestTracker.track(sessionKey, controller);
+  const cancelSessionRequests = (sessionKey, outcome = "steered") => requestTracker.cancelSession(sessionKey, outcome);
+  const cancelAllRequests = (outcome = "cancelled") => requestTracker.cancelAll(outcome);
   /** 输入栏状态队列（等待状态 / 开关状态）；在 log 与 validateConfig 定义后创建，见 createUiStatus 赋值处。 */
   let uiStatus = null;
   const control = createSessionControl(sdk, config, (record) => {
@@ -395,42 +186,6 @@ export default defineApp(async (sdk) => {
       void log(`hana-advisor-mode: ${phase} 收到非法宿主审阅策略，按未声明处理：${normalized.error}`);
     }
     return normalized;
-  }
-
-  function trackRequest(sessionKey, controller) {
-    if (!sessionKey) return () => {};
-    let set = activeRequests.get(sessionKey);
-    if (!set) {
-      set = new Set();
-      activeRequests.set(sessionKey, set);
-    }
-    set.add(controller);
-    return () => {
-      const current = activeRequests.get(sessionKey);
-      if (!current) return;
-      current.delete(controller);
-      if (!current.size) activeRequests.delete(sessionKey);
-    };
-  }
-
-  /** 取消某会话在途顾问请求；outcome 写入 AbortSignal.reason，供 askAdvisor 归一结局。 */
-  function cancelSessionRequests(sessionKey, outcome = "steered") {
-    const set = activeRequests.get(sessionKey);
-    if (!set || !set.size) return 0;
-    let count = 0;
-    for (const controller of [...set]) {
-      if (controller.signal.aborted) continue;
-      controller.abort({ outcome });
-      count += 1;
-    }
-    return count;
-  }
-
-  /** 取消全部在途顾问请求（设置切到关闭时调用）。 */
-  function cancelAllRequests(outcome = "cancelled") {
-    let count = 0;
-    for (const key of [...activeRequests.keys()]) count += cancelSessionRequests(key, outcome);
-    return count;
   }
 
   /** Global off is authoritative immediately after its write succeeds; discard queued review payloads before any later re-enable. */
