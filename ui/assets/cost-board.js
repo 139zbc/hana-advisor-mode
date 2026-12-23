@@ -5,6 +5,7 @@ import {
   DECISION_REASON_LABELS,
   OUTCOME_LABELS,
   RESULT_STATUS_LABELS,
+  SKIP_REASON_LABELS,
   outcomeSummaryParts,
   summarizeOutcomes,
 } from "./shared-labels.js";
@@ -20,10 +21,7 @@ const BOARD = $("board");
 
 let lastGeneratedAt = 0;
 
-/** 上报卡片内容高度：量 #board 实际高度，变更时重报（与 advisor-card 同一手法）。
- * 整页模式下宿主铺满整个右侧区域，这个高度上报会被忽略；保留是为了与流内卡一套代码。
- * 预期行为，真实宿主中的实际呈现待重装后确认。
- */
+/** 上报卡片内容高度：量 #board 实际高度，变更时重报（与 advisor-card 同一手法）。 */
 function reportHeight() {
   const height = Math.ceil(BOARD.getBoundingClientRect().height);
   if (height > 0) hana.ui.resize({ height });
@@ -127,7 +125,7 @@ function formatLastResults(lastResults) {
     if (!item || typeof item.outcome !== "string") return "—";
     const status = RESULT_STATUS_LABELS[item.status] || item.status || "未知";
     const outcome = OUTCOME_LABELS[item.outcome] || item.outcome;
-    const detail = item.error || (item.status === "skipped" ? item.reason : null);
+    const detail = item.error || (item.status === "skipped" ? (SKIP_REASON_LABELS[item.reason] || item.reason) : null);
     return `${status}·${outcome}${detail ? `（${String(detail).slice(0, 60)}）` : ""}`;
   };
   return `最近结构化结果：定期 ${label("review")}｜交付 ${label("delivery")}｜咨询 ${label("consult")}`;

@@ -1,4 +1,5 @@
 import { hana } from "./sdk.js";
+import { followHostTheme } from "./host-theme.js";
 import { renderMarkdown } from "./markdown.js";
 import { DECISION_LABELS, DECISION_REASON_LABELS, OUTCOME_LABELS } from "./shared-labels.js";
 
@@ -270,6 +271,7 @@ function waitForContext() {
 
 async function main() {
   hana.ready();
+  followHostTheme(hana);
   TOGGLE.addEventListener("click", toggleCollapsed);
   if (typeof ResizeObserver === "function") {
     new ResizeObserver(scheduleHeight).observe(CARD);

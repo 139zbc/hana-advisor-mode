@@ -53,6 +53,26 @@ export const DECISION_REASON_LABELS = Object.freeze({
   stale_request: "审阅期间用户发了新消息",
   session_busy: "会话不空闲，交付前建议没有送出",
   previous_failure: "同答复上次审阅未完成，本轮不重复调用",
+  already_reviewed: "同一答复已处理过",
+  legacy_reviewed: "旧存档已审过该用户消息范围",
+  max_reviews: "已达到每个请求的审阅次数上限",
+  retry_backoff: "同对象失败重试仍在退避间隔内",
+  no_new_steps: "没有新的实质工具步骤",
+});
+
+export const SKIP_REASON_LABELS = Object.freeze({
+  already_reviewed: "相同上下文在本轮已经审阅过",
+  in_flight: "相同上下文在本轮正在审阅中",
+  retry_exhausted: "相同上下文在本轮已连续两次技术失败，不再重复调用",
+  max_reviews: "已达到每个请求的审阅次数上限",
+  no_new_steps: "没有新的实质工具步骤",
+  retry_backoff: "同对象失败重试仍在退避间隔内",
+  legacy_reviewed: "旧存档已审过该用户消息范围",
+  max_rounds: "已达到修订轮次上限",
+  prior_incomplete: "相同上下文上次审阅未完成（不冒充已审）",
+  stale_request: "审阅期间用户发了新消息",
+  session_busy: "会话不空闲，交付前建议没有送出",
+  previous_failure: "同答复上次审阅未完成，本轮不重复调用",
 });
 
 export const RESULT_STATUS_LABELS = Object.freeze({

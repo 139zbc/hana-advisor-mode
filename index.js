@@ -5,6 +5,7 @@ import { createUsageTracker } from "./lib/cost.js";
 import { createLifecycle, createRequestTracker, createWaitControl } from "./lib/lifecycle.js";
 import { createToolReconciler } from "./lib/tool-reconciler.js";
 import { createUiStatus } from "./lib/ui-status.js";
+import { createToggleRefresher, globalOffChanged } from "./lib/toggle-refresh.js";
 import { createRpcMeter, formatRpcCounts } from "./lib/rpc-meter.js";
 import { registerCommands } from "./lib/commands.js";
 import { createSettingsBackend } from "./lib/settings-routes.js";
@@ -46,9 +47,83 @@ export default defineApp(async (sdk) => {
   const trackRequest = (sessionKey, controller) => requestTracker.track(sessionKey, controller);
   const cancelSessionRequests = (sessionKey, outcome = "steered") => requestTracker.cancelSession(sessionKey, outcome);
   const cancelAllRequests = (outcome = "cancelled") => requestTracker.cancelAll(outcome);
-  /** 输入栏状态队列（等待状态 / 开关状态）；在 warn/info/debug 与 validateConfig 定义后创建，见 createUiStatus 赋值处。 */
-  let uiStatus = null;
+  /** 会话事件先以轻量回调解耦：控制层创建早于 uiStatus / runtimeHooks，调用发生在装配完成后。 */
+  const sessionEvents = { changed: null, evict: null };
   const control = createSessionControl(sdk, config, (record) => {
+    sessionEvents.changed?.(record);
+  }, (pathKey) => pathKey ? state.snapshot().find((row) => pathKeyOf(row.sessionKey) === pathKey)?.sessionKey : null, {
+    maxSessions: 200,
+    meter: rpcMeter,
+    onEvict: (record) => {
+      sessionEvents.evict?.(record);
+    },
+  });
+  const validateConfig = (cfg) => control.validate(cfg);
+  const controlStale = (cfg) => control.stale(cfg);
+  const keyFor = (cfg) => cfg?.control?.record.key;
+  const disabledResult = () => ({ action: "pass" });
+  // 可观测与持久化（lib/observability.js）：日志、统计落盘、token 预算、建议存储、成本账本、读会话条目。
+  const obs = await createObservability({ sdk, config, control, state, usage, rpcMeter, validateConfig, controlStale, disabledResult });
+  const {
+    warn, info, debug, store, structuredResult, evaluateBudget, noteBudget, recordPolicySkip,
+    readConfirmedConfig, configChangedResult, invalidConfigHookResult, rejectSubagentCall,
+    rememberAdvice, recordAdvisorCall, publishCostSnapshot, refreshLedger, readSessionEntries,
+  } = obs;
+
+  // 输入栏状态队列：等待状态 / 开关状态。
+  const uiStatus = createUiStatus({ sdk, control, validateConfig, warn, reasonOf, meter: rpcMeter });
+  const { queueStatus, clearSessionWaiting, setInputStatus, refreshToggle, beginWaitingStatus } = uiStatus;
+  sessionEvents.evict = (record) => uiStatus.clearOwners(record.id);
+
+  /** Global off is authoritative immediately after its write succeeds; discard queued review payloads before any later re-enable. */
+  const clearAllPendingReviews = () => {
+    for (const record of control.records()) {
+      const st = state.peek(record.key);
+      if (st) {
+        if (st.pendingAdvice) st.stats.dropped += 1;
+        if (st.pendingNotice) st.stats.dropped += 1;
+        st.pendingAdvice = null;
+        st.pendingNotice = null;
+        st.nativeReviewDue = false;
+        st.nativeReviewDueAt = 0;
+        st.reviewOwner = null;
+        st.deliveryOwner = null;
+        st.reviewing = false;
+        st.deliveryReviewing = false;
+      }
+      clearSessionWaiting(record.id);
+    }
+  }
+
+
+  /** 同步审阅路径共享的可变状态：最近生效的预算来源与宿主策略声明（lib/sync-review.js 写入，设置页 runtimeView 读取）。 */
+  const runtimeState = {
+    lastBudgetSource: null,
+    lastHostPolicy: { declared: false, valid: false, policy: null, error: null },
+  };
+
+  // 审阅运行时钩子（能力台账探测、resolveReviewRuntime、原生/旧通道注册与按需 arm/disarm）。
+  const runtimeHooks = createRuntimeHooks({
+    sdk,
+    warn,
+    info,
+    state,
+    control,
+    config,
+    handlers: {
+      handlePostExecute: (...args) => reviewFlows.handlePostExecute(...args),
+      handleBeforeStart: (...args) => syncReview.handleBeforeStart(...args),
+      handlePostAssistant: (...args) => reviewFlows.handlePostAssistant(...args),
+      handlePreRequest: (...args) => syncReview.handlePreRequest(...args),
+      handleBeforeDelivery: (...args) => syncReview.handleBeforeDelivery(...args),
+      handleNativeAfterTools: (...args) => syncReview.handleNativeAfterTools(...args),
+      handleNativeBeforeDelivery: (...args) => syncReview.handleNativeBeforeDelivery(...args),
+    },
+  });
+  const resolveReviewRuntime = (cfg) => runtimeHooks.resolveReviewRuntime(cfg);
+
+  // 会话配置/关闭变化：取消在途请求、清理待发建议与等待状态。
+  sessionEvents.changed = (record) => {
     cancelSessionRequests(record.key, "cancelled");
     const st = state.for(record.key);
     st.pendingAdvice = null;
@@ -75,78 +150,19 @@ export default defineApp(async (sdk) => {
     st.nativeReviewDueAt = 0;
     clearSessionWaiting(record.id);
     void runtimeHooks.disarmAfterToolsReviewerIfIdle();
-  }, (pathKey) => pathKey ? state.snapshot().find((row) => pathKeyOf(row.sessionKey) === pathKey)?.sessionKey : null, {
-    maxSessions: 200,
-    meter: rpcMeter,
-    onEvict: (record) => {
-      uiStatus?.clearOwners(record.id);
-    },
-  });
-  const validateConfig = (cfg) => control.validate(cfg);
-  const controlStale = (cfg) => control.stale(cfg);
-  const keyFor = (cfg) => cfg?.control?.record.key;
-  const disabledResult = () => ({ action: "pass" });
-  // 同步审阅通道/原生注册状态与能力探测在 lib/runtime-hooks.js（runtimeHooks 在日志写入器定义后创建）。
-  /** 同步审阅路径共享的可变状态：最近生效的预算来源与宿主策略声明（lib/sync-review.js 写入，设置页 runtimeView 读取）。 */
-  const runtimeState = {
-    lastBudgetSource: null,
-    lastHostPolicy: { declared: false, valid: false, policy: null, error: null },
   };
-
-
-  /** Global off is authoritative immediately after its write succeeds; discard queued review payloads before any later re-enable. */
-  function clearAllPendingReviews() {
-    for (const record of control.records()) {
-      const st = state.peek(record.key);
-      if (st) {
-        if (st.pendingAdvice) st.stats.dropped += 1;
-        if (st.pendingNotice) st.stats.dropped += 1;
-        st.pendingAdvice = null;
-        st.pendingNotice = null;
-        st.nativeReviewDue = false;
-        st.nativeReviewDueAt = 0;
-        st.reviewOwner = null;
-        st.deliveryOwner = null;
-        st.reviewing = false;
-        st.deliveryReviewing = false;
-      }
-      clearSessionWaiting(record.id);
-    }
-  }
-
-  // 可观测与持久化（lib/observability.js）：日志、统计落盘、token 预算、建议存储、成本账本、读会话条目。
-  const obs = await createObservability({ sdk, config, control, state, usage, rpcMeter, validateConfig, controlStale, disabledResult });
-  const {
-    warn, info, debug, store, structuredResult, persistBeforePublish, evaluateBudget, noteBudget, recordPolicySkip,
-    readConfirmedConfig, configChangedResult, invalidConfigHookResult, rejectSubagentCall,
-    rememberAdvice, recordAdvisorCall, publishCostSnapshot, refreshLedger, readSessionEntries,
-  } = obs;
-
-  // 审阅运行时钩子（能力台账探测、resolveReviewRuntime、原生/旧通道注册与按需 arm/disarm）。
-  const runtimeHooks = createRuntimeHooks({
-    sdk,
-    warn,
-    info,
-    state,
-    control,
-    config,
-    handlers: {
-      handlePostExecute: (...args) => reviewFlows.handlePostExecute(...args),
-      handleBeforeStart: (...args) => syncReview.handleBeforeStart(...args),
-      handlePostAssistant: (...args) => reviewFlows.handlePostAssistant(...args),
-      handlePreRequest: (...args) => syncReview.handlePreRequest(...args),
-      handleBeforeDelivery: (...args) => syncReview.handleBeforeDelivery(...args),
-      handleNativeAfterTools: (...args) => syncReview.handleNativeAfterTools(...args),
-      handleNativeBeforeDelivery: (...args) => syncReview.handleNativeBeforeDelivery(...args),
-    },
-  });
-  const resolveReviewRuntime = (cfg) => runtimeHooks.resolveReviewRuntime(cfg);
-
-  // 输入栏状态队列依赖 warn / validateConfig，在此创建；后续代码与钩子都通过这些别名使用。
-  uiStatus = createUiStatus({ sdk, control, validateConfig, warn, reasonOf, meter: rpcMeter });
-  const { queueStatus, clearSessionWaiting, setInputStatus, refreshToggle, beginWaitingStatus } = uiStatus;
-
-
+  // 工具运行时占位：实现放在对账器创建后赋值；调用只发生在启动对账及之后。
+  const toolRuntime = { applyWanted: () => {}, applyWantedAsync: async () => {}, reconcile: async () => null };
+  const applyToolWanted = (cfg) => toolRuntime.applyWanted(cfg);
+  const applyToolWantedAsync = (cfg) => toolRuntime.applyWantedAsync(cfg);
+  const reconcileAdvisorTool = () => toolRuntime.reconcile();
+  const configDeps = { sdk, config, rpcMeter };
+  const stateDeps = { state, control, store, gate, runtimeState, runtimeHooks };
+  const obsDeps = {
+    warn, info, debug, keyFor, validateConfig, controlStale, disabledResult,
+    structuredResult, recordAdvisorCall, recordPolicySkip, readConfirmedConfig,
+    configChangedResult, invalidConfigHookResult, readSessionEntries, applyToolWanted, resolveReviewRuntime,
+  };
 
   // 审阅执行器（lib/review-runner.js）：并发名额认领、统一生命周期、后台任务收尾与结局计数。
   // 顾问模型调用与送审输入组装（lib/advisor-run.js）。
@@ -155,18 +171,17 @@ export default defineApp(async (sdk) => {
   const runner = createReviewRunner({ gate, store, sdk, meter: rpcMeter, createWaitControl, createLifecycle, trackRequest });
   // 后台审阅流程（lib/review-flows.js）：startReview/handlePostExecute/startDeliveryReview/handlePostAssistant 等。
   const reviewFlows = createReviewFlows({
-    sdk, config, rpcMeter, state, store, runner, runtimeHooks, warn, info, debug, keyFor, validateConfig,
-    readConfirmedConfig, readSessionEntries, applyToolWanted, resolveReviewRuntime, runAdvisor, buildAdvisorInput,
-    structuredResult, recordAdvisorCall, recordPolicySkip,
+    ...configDeps, ...stateDeps, ...obsDeps,
+    runner, runAdvisor, buildAdvisorInput,
     DELIVERY_FOCUS, DELIVERY_MAX_REVIEWS, DELIVERY_RETRY_BACKOFF_MS,
   });
 
   // 同步审阅路径（lib/sync-review.js）：同步定期/交付钩子、换轮归零与原生回调包装。
   const syncReview = createSyncReview({
-    sdk, config, rpcMeter, state, store, gate, control, warn, info, debug, keyFor, validateConfig, controlStale, disabledResult,
-    readConfirmedConfig, configChangedResult, invalidConfigHookResult, applyToolWanted, resolveReviewRuntime, reconcileAdvisorTool, readSessionEntries,
-    runAdvisor, buildAdvisorInput, structuredResult, recordAdvisorCall, recordPolicySkip, trackRequest, cancelSessionRequests,
-    beginWaitingStatus, setInputStatus, refreshToggle, runtimeHooks, runtimeState,
+    ...configDeps, ...stateDeps, ...obsDeps,
+    reconcileAdvisorTool, trackRequest, cancelSessionRequests,
+    runAdvisor, buildAdvisorInput,
+    beginWaitingStatus, setInputStatus, refreshToggle,
     APP_ID, DELIVERY_FOCUS, EARLY_DELIVERY_MAX_ROUNDS, ENTRY_TEXT_MAX,
   });
 
@@ -179,8 +194,8 @@ export default defineApp(async (sdk) => {
 
   // 工具定义在 lib/advisor-tools.js（advisor 按需咨询工具 + advisor_image_probe 诊断工具）。
   const advisorTools = createAdvisorTools({
-    sdk, rpcMeter, config, control, state, store, warn, debug, info, applyToolWanted, validateConfig, keyFor,
-    readConfirmedConfig, rejectSubagentCall, trackRequest, runAdvisor, buildAdvisorInput, rememberAdvice, structuredResult, recordAdvisorCall, recordPolicySkip,
+    ...configDeps, ...stateDeps, ...obsDeps,
+    rejectSubagentCall, trackRequest, runAdvisor, buildAdvisorInput, rememberAdvice,
   });
 
   /** advisor_image_probe 只有宿主提供正式 resources.stat/read 时才注册；单独对账，注册失败不影响 advisor。 */
@@ -204,37 +219,33 @@ export default defineApp(async (sdk) => {
   });
   const syncAdvisorTool = () => advisorTool.sync();
   const syncProbeTool = () => probeTool.sync();
-  function setToolWanted(cfg) {
+  const setToolWanted = (cfg) => {
     const ondemand = (cfg?.globalMode ?? cfg?.mode) === "ondemand";
     advisorTool.setWanted(ondemand);
     probeTool.setWanted(ondemand && probeSupported);
-  }
-  /** 按配置对齐工具可见性并异步对账（配置变化后各钩子/接口共用的入口，不等对账完成）。 */
-  function applyToolWanted(cfg) {
-    setToolWanted(cfg);
-    void syncAdvisorTool();
-    void syncProbeTool();
-  }
-  /** 按配置对齐工具可见性并等两轮对账完成（5 秒定时对账、设置页保存等需要 await 的调用方共用）。 */
-  async function applyToolWantedAsync(cfg) {
-    setToolWanted(cfg);
-    await syncAdvisorTool();
-    await syncProbeTool();
-  }
-
-  /** 重读设置（跳过缓存）后对一次工具可见性；返回已确认的配置（未确认时为 null）。 */
-  async function reconcileAdvisorTool() {
-    const cfg = await config.read({ fresh: true });
-    await applyToolWantedAsync(validateConfig(cfg) ? cfg : null);
-    if (validateConfig(cfg)) {
-      await runtimeHooks.syncRegistrations(cfg);
-    }
-    if (validateConfig(cfg) && cfg.mode === "off") {
-      cancelAllRequests("cancelled");
-      clearAllPendingReviews();
-    }
-    return validateConfig(cfg) ? cfg : null;
-  }
+  };
+  Object.assign(toolRuntime, {
+    applyWanted(cfg) {
+      setToolWanted(cfg);
+      void syncAdvisorTool();
+      void syncProbeTool();
+    },
+    async applyWantedAsync(cfg) {
+      setToolWanted(cfg);
+      await syncAdvisorTool();
+      await syncProbeTool();
+    },
+    async reconcile() {
+      const cfg = await config.read({ fresh: true });
+      await toolRuntime.applyWantedAsync(validateConfig(cfg) ? cfg : null);
+      if (validateConfig(cfg)) await runtimeHooks.syncRegistrations(cfg);
+      if (validateConfig(cfg) && cfg.mode === "off") {
+        cancelAllRequests("cancelled");
+        clearAllPendingReviews();
+      }
+      return validateConfig(cfg) ? cfg : null;
+    },
+  });
 
   // 启动时先对一次（此时应用设置表可能还没登记，读到默认值按需咨询；之后定时对账与钩子会纠正）。
   await reconcileAdvisorTool();
@@ -301,9 +312,17 @@ export default defineApp(async (sdk) => {
   // 定时对账：设置变更没有任何推送，靠轮询把注册 / 注销对到当前介入方式；顺手按 TTL 刷新成本看板的账本。
   // 单轮先做一次 fresh 配置读取，全轮共享；只有全局配置语义变化或会话自身代际变化时才刷新输入栏开关，
   // 不对全部历史会话每 5 秒无差别发起 sessions.context / config.getAll / config.get / inputStatus.set。
-  let lastToggleGlobalCfg = null;
+  let lastToggleCfg = null;
   let lastWindowRpc = rpcMeter.snapshot();
+  let toolTickRunning = false;
+  const toggleRefresher = createToggleRefresher({
+    uiStatus, refreshToggle, warn, reasonOf,
+    intervalMs: TOOL_SYNC_INTERVAL_MS,
+    evictRecord: (id) => control.evict?.(id),
+  });
   const toolTimer = setInterval(() => {
+    if (toolTickRunning) return;
+    toolTickRunning = true;
     void (async () => {
       try {
         // 只累加不变量：窗口计数用差值（不重置累计，避免与进行中的按需咨询行互相干扰）。
@@ -312,15 +331,14 @@ export default defineApp(async (sdk) => {
         const cfg = await reconcileAdvisorTool();
         await refreshLedger();
         if (cfg?.debug) await info(`hana-advisor-mode rpc: window ${formatRpcCounts(windowCounts)}`);
-        const globalChanged = cfg !== lastToggleGlobalCfg;
-        lastToggleGlobalCfg = cfg;
-        const ticket = control.ticket();
-        for (const record of control.records()) {
-          if (!globalChanged && uiStatus.toggleSynced.get(record) === record.generation) continue;
-          void refreshToggle({ sessionId: record.id, sessionPath: record.sessionPath }, ticket, cfg);
-        }
+        // 输入栏开关文案只依赖全局 off/on：无关配置变化不触发批量刷新。
+        const offChanged = globalOffChanged(lastToggleCfg, cfg);
+        lastToggleCfg = cfg;
+        await toggleRefresher.refresh(control.records(), control.ticket(), cfg, offChanged);
       } catch (error) {
         await warn(`hana-advisor-mode: 定时对账失败：${reasonOf(error)}`);
+      } finally {
+        toolTickRunning = false;
       }
     })();
   }, TOOL_SYNC_INTERVAL_MS);
