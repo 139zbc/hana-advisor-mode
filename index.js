@@ -117,7 +117,7 @@ export default defineApp(async (sdk) => {
   // 可观测与持久化（lib/observability.js）：日志、统计落盘、token 预算、建议存储、成本账本、读会话条目。
   const obs = await createObservability({ sdk, config, control, state, usage, rpcMeter, validateConfig, controlStale, disabledResult });
   const {
-    log, logDebug, note, store, structuredResult, persistBeforePublish, evaluateBudget, noteBudget, recordPolicySkip,
+    warn, info, debug, store, structuredResult, persistBeforePublish, evaluateBudget, noteBudget, recordPolicySkip,
     readConfirmedConfig, configChangedResult, invalidConfigHookResult, rejectSubagentCall,
     rememberAdvice, recordAdvisorCall, publishCostSnapshot, refreshLedger, readSessionEntries,
   } = obs;
@@ -125,8 +125,8 @@ export default defineApp(async (sdk) => {
   // 审阅运行时钩子（能力台账探测、resolveReviewRuntime、原生/旧通道注册与按需 arm/disarm）。
   const runtimeHooks = createRuntimeHooks({
     sdk,
-    log,
-    note,
+    warn,
+    info,
     state,
     control,
     config,
@@ -143,7 +143,7 @@ export default defineApp(async (sdk) => {
   const resolveReviewRuntime = (cfg) => runtimeHooks.resolveReviewRuntime(cfg);
 
   // 输入栏状态队列依赖 log / validateConfig，在此创建；后续代码与钩子都通过这些别名使用。
-  uiStatus = createUiStatus({ sdk, control, validateConfig, log, reasonOf, meter: rpcMeter });
+  uiStatus = createUiStatus({ sdk, control, validateConfig, warn, reasonOf, meter: rpcMeter });
   const { queueStatus, clearSessionWaiting, setInputStatus, refreshToggle, beginWaitingStatus } = uiStatus;
 
 
@@ -155,7 +155,7 @@ export default defineApp(async (sdk) => {
   const runner = createReviewRunner({ gate, store, sdk, meter: rpcMeter, createWaitControl, createLifecycle, trackRequest });
   // 后台审阅流程（lib/review-flows.js）：startReview/handlePostExecute/startDeliveryReview/handlePostAssistant 等。
   const reviewFlows = createReviewFlows({
-    sdk, config, rpcMeter, state, store, runner, runtimeHooks, log, logDebug, keyFor, validateConfig,
+    sdk, config, rpcMeter, state, store, runner, runtimeHooks, warn, debug, keyFor, validateConfig,
     readConfirmedConfig, readSessionEntries, applyToolWanted, resolveReviewRuntime, runAdvisor, buildAdvisorInput,
     structuredResult, recordAdvisorCall, recordPolicySkip,
     DELIVERY_FOCUS, DELIVERY_MAX_REVIEWS, DELIVERY_RETRY_BACKOFF_MS,
@@ -163,7 +163,7 @@ export default defineApp(async (sdk) => {
 
   // 同步审阅路径（lib/sync-review.js）：同步定期/交付钩子、换轮归零与原生回调包装。
   const syncReview = createSyncReview({
-    sdk, config, rpcMeter, state, store, gate, control, log, logDebug, keyFor, validateConfig, controlStale, disabledResult,
+    sdk, config, rpcMeter, state, store, gate, control, warn, debug, keyFor, validateConfig, controlStale, disabledResult,
     readConfirmedConfig, configChangedResult, invalidConfigHookResult, applyToolWanted, resolveReviewRuntime, reconcileAdvisorTool, readSessionEntries,
     runAdvisor, buildAdvisorInput, structuredResult, recordAdvisorCall, recordPolicySkip, trackRequest, cancelSessionRequests,
     beginWaitingStatus, setInputStatus, refreshToggle, runtimeHooks, runtimeState,
@@ -179,7 +179,7 @@ export default defineApp(async (sdk) => {
 
   // 工具定义在 lib/advisor-tools.js（advisor 按需咨询工具 + advisor_image_probe 诊断工具）。
   const advisorTools = createAdvisorTools({
-    sdk, rpcMeter, config, control, state, store, log, logDebug, note, applyToolWanted, validateConfig, keyFor,
+    sdk, rpcMeter, config, control, state, store, warn, debug, info, applyToolWanted, validateConfig, keyFor,
     readConfirmedConfig, rejectSubagentCall, trackRequest, runAdvisor, buildAdvisorInput, rememberAdvice, structuredResult, recordAdvisorCall, recordPolicySkip,
   });
 
@@ -189,18 +189,18 @@ export default defineApp(async (sdk) => {
   const advisorTool = createToolReconciler({
     sdk,
     spec: advisorTools.advisorToolSpec,
-    onChange: (desired) => note(
+    onChange: (desired) => info(
       desired
         ? "hana-advisor-mode: 按需咨询模式，advisor 工具对主模型可见"
         : "hana-advisor-mode: 非按需咨询模式，advisor 工具已对主模型隐藏",
     ),
-    onError: (error) => log(`hana-advisor-mode: 切换 advisor 工具可见性失败：${reasonOf(error)}`),
+    onError: (error) => warn(`hana-advisor-mode: 切换 advisor 工具可见性失败：${reasonOf(error)}`),
   });
   const probeTool = createToolReconciler({
     sdk,
     spec: advisorTools.imageProbeToolSpec,
     supported: probeSupported,
-    onError: (error) => log(`hana-advisor-mode: 切换 advisor_image_probe 工具可见性失败：${reasonOf(error)}`),
+    onError: (error) => warn(`hana-advisor-mode: 切换 advisor_image_probe 工具可见性失败：${reasonOf(error)}`),
   });
   const syncAdvisorTool = () => advisorTool.sync();
   const syncProbeTool = () => probeTool.sync();
@@ -238,7 +238,7 @@ export default defineApp(async (sdk) => {
 
   // 启动时先对一次（此时应用设置表可能还没登记，读到默认值按需咨询；之后定时对账与钩子会纠正）。
   await reconcileAdvisorTool();
-  await note(`hana-advisor-mode: advisor 工具${advisorTool.visible() ? "对主模型可见" : "对主模型隐藏"}`);
+  await info(`hana-advisor-mode: advisor 工具${advisorTool.visible() ? "对主模型可见" : "对主模型隐藏"}`);
 
   // ── 自定义设置页的后端（sdk.routes）：模块 lib/settings-routes.js ─────────
   // 设置页页面（ui/settings.html）用 hana.api.fetch 调这两个接口；改一个字段就立即存活并刷新缓存。
@@ -262,7 +262,7 @@ export default defineApp(async (sdk) => {
       clearAllPendingReviews();
       return cancelled;
     },
-    log,
+    warn,
   });
   await settingsBackend.registerSettingsRoutes();
 
@@ -276,7 +276,7 @@ export default defineApp(async (sdk) => {
 
   // 输入栏顾问开关工具（advisorToggle）的注册在 lib/toggle-tool.js。
   await registerAdvisorToggle({
-    sdk, control, validateConfig, refreshToggle, log, reasonOf, rejectSubagentCall: rejectSubagentCall,
+    sdk, control, validateConfig, refreshToggle, warn, reasonOf, rejectSubagentCall: rejectSubagentCall,
     textResult, SUBAGENT_REJECT_TEXT,
   });
 
@@ -295,7 +295,7 @@ export default defineApp(async (sdk) => {
       getLedger: obs.getLedger,
     });
   } catch (error) {
-    await log(`hana-advisor-mode: 斜杠命令不可用（注册失败）：${reasonOf(error)}`);
+    await warn(`hana-advisor-mode: 斜杠命令不可用（注册失败）：${reasonOf(error)}`);
   }
 
   // 定时对账：设置变更没有任何推送，靠轮询把注册 / 注销对到当前介入方式；顺手按 TTL 刷新成本看板的账本。
@@ -311,7 +311,7 @@ export default defineApp(async (sdk) => {
         lastWindowRpc = rpcMeter.snapshot();
         const cfg = await reconcileAdvisorTool();
         await refreshLedger();
-        if (cfg?.debug) await note(`hana-advisor-mode rpc: window ${formatRpcCounts(windowCounts)}`);
+        if (cfg?.debug) await info(`hana-advisor-mode rpc: window ${formatRpcCounts(windowCounts)}`);
         const globalChanged = cfg !== lastToggleGlobalCfg;
         lastToggleGlobalCfg = cfg;
         const ticket = control.ticket();
@@ -320,7 +320,7 @@ export default defineApp(async (sdk) => {
           void refreshToggle({ sessionId: record.id, sessionPath: record.sessionPath }, ticket, cfg);
         }
       } catch (error) {
-        await log(`hana-advisor-mode: 定时对账失败：${reasonOf(error)}`);
+        await warn(`hana-advisor-mode: 定时对账失败：${reasonOf(error)}`);
       }
     })();
   }, TOOL_SYNC_INTERVAL_MS);
