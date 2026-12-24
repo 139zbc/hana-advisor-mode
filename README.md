@@ -2,11 +2,11 @@
 
 让 HanaAgent 的主模型在任务的关键节点向另一个模型征求意见。主模型负责调研、执行和交付，顾问根据当前会话的送审材料指出遗漏、方向偏差和交付风险。顾问请求不提供工具。灵感来自 MiniMax Code 的顾问功能。
 
-当前版本为 [0.14.8](https://github.com/139zbc/hana-advisor-mode/releases)。安装最低要求为 HanaAgent `1.6.69-beta`。建议使用 `1.6.75-beta` 或以上版本，以使用宿主原生审阅通道。
+当前版本为 [0.15.0](https://github.com/139zbc/hana-advisor-mode/releases)。安装最低要求为 HanaAgent `1.6.75-beta`（宿主原生审阅通道的起点）。0.15.0 起只使用宿主原生审阅通道，不再兼容旧热补丁通道，也不需要安装 `HanaAdvisorHooks`。
 
 ## 安装与启用
 
-1. 从 [GitHub Releases](https://github.com/139zbc/hana-advisor-mode/releases) 下载 `app-hana-advisor-mode-0.14.8.zip`，通过 HanaAgent 的 App 安装入口安装并确认。
+1. 从 [GitHub Releases](https://github.com/139zbc/hana-advisor-mode/releases) 下载 `app-hana-advisor-mode-0.15.0.zip`，通过 HanaAgent 的 App 安装入口安装并确认。
 2. 在需要使用顾问的 Agent 上启用 App，并在安全设置中授予所用功能对应的能力。
 3. 打开「设置 → 顾问模式」，选择顾问供应商、模型和介入方式。支持推理档次的模型还可以选择思考档次。
 
@@ -22,7 +22,7 @@
 
 ### 定期审阅如何运行
 
-HanaAgent `1.6.75-beta` 及以上版本优先使用宿主提供的 `agent/review-after-tools` 和 `agent/review-before-delivery`，这两个原生通道可直接使用，无需安装 `HanaAdvisorHooks` 服务端补丁。旧宿主可使用已有兼容通道。途中与交付前两个阶段各自判断宿主支持与授权，满足条件时可采用后台审阅。
+定期审阅只使用宿主提供的 `agent/review-after-tools` 和 `agent/review-before-delivery` 两个原生审阅通道，可直接使用，无需任何服务端补丁；也不探测、不调用旧的热补丁钩子。原生通道注册失败时，同步审阅退回后台路径（`tools/post-execute` 与 `messages/post-assistant`），不会宣称同步生效。途中与交付前两个阶段各自判断宿主支持与授权，满足条件时可采用后台审阅。
 
 - **途中审阅**按工具执行结果计数，并行工具结果分别计入。同步审阅在下一次主模型请求前运行，后台意见随之后的工具结果回传。
 - **交付前审阅**发现需要修正的问题时，可让主模型继续改稿。原生通道最多要求两轮修订。达到上限会记录新稿未再验收。流式答复可能在审阅结束前已经显示。
@@ -38,7 +38,7 @@ HanaAgent `1.6.75-beta` 及以上版本优先使用宿主提供的 `agent/review
 | 工具结果与近期消息 | 单条工具结果最多保留 2,000 字符，尽量保留最近 40 条消息，优先保留当前请求和待审答复。 |
 | Token 软预算 | 单轮 100,000、单会话 1,000,000。达到预算会告警，设置为 0 可关闭该项告警。 |
 
-成本看板显示顾问调用次数、耗时、用量和审阅结果。获授权后可同时读取宿主用量账本。供应商未返回用量时，记录显示为未知。设置页可开启调试日志，以查看工具计数和审阅状态。
+成本看板显示顾问调用次数、耗时、用量和审阅结果。获授权后可同时读取宿主用量账本。用量口径分两层：已记录用量（模型给出了用量的调用，无论最终是否送达，含模型完成后最终取消或超时的已知消耗）与尝试结局（已返回、超时、取消、失败等）。会话用量与全局用量采用同一口径。供应商未返回用量时，记录显示为未知，不编造 token。设置页可开启调试日志，以查看工具计数和审阅状态。
 
 - `/advisor_models` 查看可用的顾问模型。
 - `/advisor_stats` 查看当前会话的顾问状态与统计。
@@ -59,7 +59,6 @@ HanaAgent `1.6.75-beta` 及以上版本优先使用宿主提供的 `agent/review
 | 读取符合条件的当前会话引用图片和执行图片诊断 | `app/resources.read` |
 | 统计工具执行、在新轮开始时清理旧请求、触发后台交付审阅 | `app/hooks.tools-post-execute`、`app/hooks.agent-before-start`、`app/hooks.messages-post-assistant` |
 | 接入原生途中与交付前审阅，追加意见或请求修订 | `app/hooks.review-after-tools`、`app/hooks.review-before-delivery`、`app/hooks.review-append`、`app/hooks.review-revise` |
-| 兼容旧宿主的同步审阅通道 | `app/hooks.agent-pre-step` |
 | 写回后台审阅意见，并在需要时发起一轮修订 | `app/sessions.manage`、`app/session.start-turn` |
 | 显示输入栏会话开关和等待状态 | `app/input.status` |
 | 读取成本看板所需的宿主用量账本 | `app/usage.read` |

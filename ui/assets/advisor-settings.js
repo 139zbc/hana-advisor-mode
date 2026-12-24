@@ -21,24 +21,16 @@ function syncRegistrationLabel(runtime) {
   return "注册状态未知";
 }
 
-/** 同步通道：原生（Hana 1.6.75+）或旧热补丁通道。 */
+/** 同步通道：只有宿主原生审阅通道（agent/review-*）；none 表示原生词注册失败，同步审阅退回后台。 */
 function syncChannelLabel(runtime) {
   if (runtime?.syncChannel === "native") return "宿主原生审阅通道（agent/review-*）";
-  if (runtime?.syncChannel === "legacy") return "旧同步通道（agent/pre-request、agent/before-delivery）";
-  return "未注册任何同步审阅通道";
+  return "未注册原生同步审阅通道（agent/review-*）";
 }
 
-/** 交付前修订轮次上限：原生通道用注册选项 maxRevisions（宿主上限 2），旧通道 3。 */
+/** 交付前修订轮次上限：使用注册时传给宿主的 maxRevisions（宿主上限 2）。 */
 function hostRoundText(runtime) {
-  if (runtime?.syncChannel === "native") {
-    const limit = runtime?.syncOptions && typeof runtime.syncOptions.maxRevisions === "number" ? runtime.syncOptions.maxRevisions : 2;
-    return `原生通道宿主最多 ${limit} 轮`;
-  }
-  const policy = runtime?.hostPolicy;
-  if (policy?.valid === true && Number.isFinite(policy.maxRevisions) && policy.maxRevisions >= 1) {
-    return `宿主最多 ${policy.maxRevisions} 轮`;
-  }
-  return "宿主最多 3 轮";
+  const limit = runtime?.syncOptions && typeof runtime.syncOptions.maxRevisions === "number" ? runtime.syncOptions.maxRevisions : 2;
+  return `原生通道宿主最多 ${limit} 轮`;
 }
 
 function syncAuthorizationLabel(runtime) {
@@ -84,40 +76,28 @@ function modeReviewPathText(cfg) {
   return "";
 }
 
-/** 本次预算来源：原生 deadline / 宿主声明策略 / 估算。 */
+/** 最近一次实际生效的等待预算来源：宿主 deadlineMs，或载荷未给 deadlineMs 时的 App 配置。 */
 function budgetSourceText(runtime) {
   switch (runtime?.budgetSource) {
-    case "native-deadline": return "原生 deadline";
-    case "host-declared": return "宿主声明策略";
-    case "env-estimate": return "环境变量估算";
-    case "default-estimate": return "默认估算";
+    case "native-deadline": return "宿主原生 deadline";
+    case "app-config": return "App 配置（载荷未给 deadline）";
     default: return null;
   }
 }
 
-/** 本次宿主策略：只在实收声明后展示；原生通道改展注册选项与 deadline 预算。 */
-function hostPolicyText(runtime) {
-  const policy = runtime?.hostPolicy;
-  if (!policy || typeof policy !== "object" || policy.declared !== true) {
-    if (runtime?.syncChannel === "native") {
-      const options = runtime.syncOptions;
-      const rev = options && typeof options.maxRevisions === "number" ? options.maxRevisions : 2;
-      const timeout = options && typeof options.timeoutMs === "number" ? Math.round(options.timeoutMs / 1000) : 180;
-      const source = budgetSourceText(runtime);
-      return `原生通道：宿主按 deadlineMs 给剩余预算，等待上限 ${timeout} 秒、最多 ${rev} 次修订${source ? `；预算来源：${source}` : ""}。`;
-    }
-    return "宿主策略未声明（按估算预算运行）。";
-  }
-  if (policy.valid !== true) return `宿主声明无效，按未声明处理（${policy.error || "取值非法"}）。`;
-  const seconds = typeof policy.timeoutMs === "number" ? Math.round(policy.timeoutMs / 1000) : "?";
-  return `宿主策略：协议 ${policy.protocol} · ${policy.quality === "audit" ? "审计" : "标准"} · 等待上限 ${seconds} 秒 · 最多 ${policy.maxRevisions} 次修订。`;
+/** 原生通道注册选项与最近预算来源（只展示，不写回配置）。 */
+function nativeReviewText(runtime) {
+  if (runtime?.syncChannel !== "native") return null;
+  const options = runtime.syncOptions;
+  const rev = options && typeof options.maxRevisions === "number" ? options.maxRevisions : 2;
+  const timeout = options && typeof options.timeoutMs === "number" ? Math.round(options.timeoutMs / 1000) : 180;
+  const source = budgetSourceText(runtime);
+  return `原生通道：宿主按 deadlineMs 给剩余预算，等待上限 ${timeout} 秒、最多 ${rev} 次修订${source ? `；最近预算来源：${source}` : ""}。`;
 }
 
-/** 宿主策略只在定期模式附在运行状态后；其他模式仅保留已声明但无效的异常提示。 */
-function shouldShowHostPolicy(cfg, runtime) {
-  if (cfg.mode === "periodic") return true;
-  const policy = runtime?.hostPolicy;
-  return Boolean(policy && typeof policy === "object" && policy.declared === true && policy.valid !== true);
+/** 注册选项只在定期模式附在运行状态后。 */
+function shouldShowNativeReview(cfg) {
+  return cfg.mode === "periodic";
 }
 
 function updateModeHint(cfg, runtime = state?.runtime) {
@@ -132,7 +112,7 @@ function updateModeHint(cfg, runtime = state?.runtime) {
   $("mode-hint").textContent = [base, path].filter(Boolean).join(" ");
   const runtimeNode = $("runtime-status");
   if (runtimeNode) {
-    runtimeNode.textContent = [syncRuntimeText(cfg, runtime), shouldShowHostPolicy(cfg, runtime) ? hostPolicyText(runtime) : ""]
+    runtimeNode.textContent = [syncRuntimeText(cfg, runtime), shouldShowNativeReview(cfg) ? nativeReviewText(runtime) : ""]
       .filter(Boolean)
       .join(" ");
   }

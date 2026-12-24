@@ -2,16 +2,13 @@ import { hana } from "./sdk.js";
 import { followHostTheme } from "./host-theme.js";
 import { renderMarkdown } from "./markdown.js";
 import { DECISION_LABELS, DECISION_REASON_LABELS, OUTCOME_LABELS } from "./shared-labels.js";
+import { adviceFromSearch, resolveAdviceRecord } from "./advice-source.js";
 
 const CARD = document.getElementById("card");
 const STATUS = document.getElementById("startup-status");
 const BODY = document.getElementById("body");
 const META = document.getElementById("meta");
 const TOGGLE = document.getElementById("toggle");
-const ITEM_PREFIX = "advice:item:";
-const LATEST_KEY = "advice:latest";
-const sessionKey = (sessionId) => `advice:session:${sessionId}`;
-const ADVICE_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const COLLAPSED_LINES = 3;
 // 结局与送审结论标签来自 shared-labels.js（与成本看板同一份）。
 const IMAGE_REASON_LABELS = {
@@ -115,10 +112,7 @@ function formatTime(value) {
 /** 本次卡片绑定的建议 id，来自 details.card.route 的 ?advice=<id>。 */
 function adviceFromLocation() {
   try {
-    const params = new URLSearchParams(window.location.search);
-    if (!params.has("advice")) return { bound: false, id: null };
-    const id = params.get("advice");
-    return { bound: true, id: typeof id === "string" && ADVICE_ID.test(id) ? id : null };
+    return adviceFromSearch(window.location.search);
   } catch {
     return { bound: false, id: null };
   }
@@ -235,33 +229,21 @@ function render(record) {
   window.setTimeout(scheduleHeight, 240);
 }
 
-async function getRecord(key) {
+/** 读取一个建议存储键：读取异常与读到空值分开返回，不把“读不到”当成“没有”。 */
+async function readStored(key) {
   try {
     const result = await hana.storage.global.get(key);
     const value = result && typeof result === "object" ? result.value : undefined;
-    return value && typeof value === "object" && typeof value.text === "string" ? value : null;
+    return { ok: true, value };
   } catch {
-    // 读不到这个键就试下一个来源。
-    return null;
+    return { ok: false };
   }
 }
 
-/**
- * 带了 advice 参数（哪怕格式不对）就只认这次建议自己的快照，读不到就当作已过期，绝不回退到别的建议；
- * 没有 advice 参数时（0.3.0 的旧卡或手工从卡片中心打开）才退回会话键与全局最新。
- */
-async function readRecord(advice, sessionId) {
-  if (advice.bound) return advice.id ? getRecord(`${ITEM_PREFIX}${advice.id}`) : null;
-  if (sessionId) {
-    const item = await getRecord(sessionKey(sessionId));
-    if (item) return item;
-  }
-  return getRecord(LATEST_KEY);
-}
-
+/** 等待卡片上下文；超时仍未到返回 timedOut=true，不把超时当成“没有会话身份的全局卡片”。 */
 function waitForContext() {
   const current = hana.surface.getContext();
-  if (current) return Promise.resolve(current);
+  if (current) return Promise.resolve({ context: current, timedOut: false });
   return new Promise((resolve) => {
     let settled = false;
     let off = () => {};
@@ -269,7 +251,8 @@ function waitForContext() {
       if (settled) return;
       settled = true;
       off();
-      resolve(value);
+      const context = value || null;
+      resolve({ context, timedOut: context === null });
     };
     off = hana.surface.onContextChanged((next) => {
       if (next) finish(next);
@@ -286,15 +269,23 @@ async function main() {
     new ResizeObserver(scheduleHeight).observe(CARD);
   }
   const advice = adviceFromLocation();
-  const context = await waitForContext();
+  const { context, timedOut } = await waitForContext();
   const sessionId = context?.originSessionId || context?.embeddedSessionId || null;
-  const record = await readRecord(advice, sessionId);
-  if (!record && advice.bound) {
+  const source = await resolveAdviceRecord({ advice, sessionId, context, contextTimedOut: timedOut, read: readStored });
+  if (source.status === "unavailable") {
+    showStatus(source.reason === "context-unconfirmed"
+      ? "未能确认卡片所属会话，暂不显示顾问建议；请从会话内重新打开这张卡片。"
+      : "暂时无法读取顾问建议，请稍后重开卡片。");
+    scheduleHeight();
+    return;
+  }
+  if (source.status === "expired") {
     showStatus("这条建议已过期（只保留最近 20 份）。");
     scheduleHeight();
     return;
   }
-  render(record);
+  // empty 与 ok 都交给 render：没有记录时显示「暂无顾问建议」。
+  render(source.status === "ok" ? source.record : null);
   window.addEventListener("resize", scheduleHeight);
 }
 

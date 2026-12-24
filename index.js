@@ -23,10 +23,6 @@ import { createSessionControl, pathKeyOf } from "./lib/session-control.js";
 export const name = "hana-advisor-mode";
 
 const APP_ID = "hana-advisor-mode";
-/** 交付前审阅在同一次执行内最多修订几轮（旧同步通道与热补丁宿主计数器上限一致）。 */
-const EARLY_DELIVERY_MAX_ROUNDS = 3;
-/** 单条追加消息正文上限（宿主建议 32 KiB，这里留余量）。 */
-const ENTRY_TEXT_MAX = 30000;
 const DELIVERY_FOCUS = "主模型刚给出最终答复（投影最后一条 [助手]），请对照用户的原始需求与后续更正审阅这份交付。";
 /** 每个用户请求最多 2 次有效审阅：首次 + 有新实质工具步骤的一次修订复审。 */
 const DELIVERY_MAX_REVIEWS = 2;
@@ -63,9 +59,8 @@ export default defineApp(async (sdk) => {
   const validateConfig = (cfg) => control.validate(cfg);
   const controlStale = (cfg) => control.stale(cfg);
   const keyFor = (cfg) => cfg?.control?.record.key;
-  const disabledResult = () => ({ action: "pass" });
   // 可观测与持久化（lib/observability.js）：日志、统计落盘、token 预算、建议存储、成本账本、读会话条目。
-  const obs = await createObservability({ sdk, config, control, state, usage, rpcMeter, validateConfig, controlStale, disabledResult });
+  const obs = await createObservability({ sdk, config, control, state, usage, rpcMeter, validateConfig, controlStale });
   const {
     warn, info, debug, store, structuredResult, evaluateBudget, noteBudget, recordPolicySkip,
     readConfirmedConfig, configChangedResult, invalidConfigHookResult, rejectSubagentCall,
@@ -101,13 +96,12 @@ export default defineApp(async (sdk) => {
   }
 
 
-  /** 同步审阅路径共享的可变状态：最近生效的预算来源与宿主策略声明（lib/sync-review.js 写入，设置页 runtimeView 读取）。 */
+  /** 同步审阅路径共享的可变状态：最近一次实际生效的等待预算来源（lib/sync-review.js 写入，设置页 runtimeView 读取）。 */
   const runtimeState = {
     lastBudgetSource: null,
-    lastHostPolicy: { declared: false, valid: false, policy: null, error: null },
   };
 
-  // 审阅运行时钩子（能力台账探测、resolveReviewRuntime、原生/旧通道注册与按需 arm/disarm）。
+  // 审阅运行时钩子（能力台账探测、resolveReviewRuntime、原生审阅通道注册与按需 arm/disarm）。
   const runtimeHooks = createRuntimeHooks({
     sdk,
     warn,
@@ -119,8 +113,6 @@ export default defineApp(async (sdk) => {
       handlePostExecute: (...args) => reviewFlows.handlePostExecute(...args),
       handleBeforeStart: (...args) => syncReview.handleBeforeStart(...args),
       handlePostAssistant: (...args) => reviewFlows.handlePostAssistant(...args),
-      handlePreRequest: (...args) => syncReview.handlePreRequest(...args),
-      handleBeforeDelivery: (...args) => syncReview.handleBeforeDelivery(...args),
       handleNativeAfterTools: (...args) => syncReview.handleNativeAfterTools(...args),
       handleNativeBeforeDelivery: (...args) => syncReview.handleNativeBeforeDelivery(...args),
     },
@@ -165,7 +157,7 @@ export default defineApp(async (sdk) => {
   const configDeps = { sdk, config, rpcMeter };
   const stateDeps = { state, control, store, gate, runtimeState, runtimeHooks };
   const obsDeps = {
-    warn, info, debug, keyFor, validateConfig, controlStale, disabledResult,
+    warn, info, debug, keyFor, validateConfig, controlStale,
     structuredResult, recordAdvisorCall, recordPolicySkip, readConfirmedConfig,
     configChangedResult, invalidConfigHookResult, readSessionEntries, applyToolWanted, resolveReviewRuntime,
   };
@@ -182,13 +174,13 @@ export default defineApp(async (sdk) => {
     DELIVERY_FOCUS, DELIVERY_MAX_REVIEWS, DELIVERY_RETRY_BACKOFF_MS,
   });
 
-  // 同步审阅路径（lib/sync-review.js）：同步定期/交付钩子、换轮归零与原生回调包装。
+  // 同步审阅路径（lib/sync-review.js）：原生 after-tools / before-delivery 审阅主体、换轮归零与回调包装。
   const syncReview = createSyncReview({
     ...configDeps, ...stateDeps, ...obsDeps,
     reconcileAdvisorTool, trackRequest, cancelSessionRequests, cancelPendingRequests,
     runAdvisor, buildAdvisorInput,
     beginWaitingStatus, setInputStatus, refreshToggle,
-    APP_ID, DELIVERY_FOCUS, EARLY_DELIVERY_MAX_ROUNDS, ENTRY_TEXT_MAX,
+    APP_ID, DELIVERY_FOCUS,
   });
 
 
@@ -268,7 +260,6 @@ export default defineApp(async (sdk) => {
     runtimeView: () => ({
       syncOptions: runtimeHooks.options,
       budgetSource: runtimeState.lastBudgetSource,
-      hostPolicy: runtimeState.lastHostPolicy,
       toolVisible: advisorTool.visible(),
     }),
     onConfigApplied: async (cfg) => {
@@ -298,7 +289,7 @@ export default defineApp(async (sdk) => {
     textResult, SUBAGENT_REJECT_TEXT,
   });
 
-  // 宿主钩子注册（tools/post-execute、换轮归零、messages/post-assistant、原生/旧同步审阅）在 lib/runtime-hooks.js。
+  // 宿主钩子注册（tools/post-execute、换轮归零、messages/post-assistant、宿主原生同步审阅）在 lib/runtime-hooks.js。
   await runtimeHooks.installHooks();
 
   // ── 斜杠命令 ─────────────────────────────────────────────────────

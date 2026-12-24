@@ -98,10 +98,10 @@ function renderKinds(usage) {
     const total = Number(b.totalTokens) || 0;
     const card = el("article", "kind");
     const top = el("div", "kind-top");
-    top.append(el("span", "kind-name", KIND_LABELS[kind]), el("span", "kind-calls", `${calls} 次`));
+    top.append(el("span", "kind-name", KIND_LABELS[kind]), el("span", "kind-calls", `${calls} 次（已记录用量）`));
     card.append(top);
     card.append(el("div", "kind-tokens", `${tokens(total)} tokens`));
-    card.append(el("div", "kind-sub", `均耗时 ${seconds(b.elapsedMs, calls)}（按已返回） · 输入 ${tokens(b.input)} · 输出 ${tokens(b.output)} · 缓存读 ${tokens(b.cacheRead)} · 写 ${tokens(b.cacheWrite)}${Number(b.unknownUsageCalls) > 0 ? ` · 用量未知 ${Number(b.unknownUsageCalls)} 次` : ""}`));
+    card.append(el("div", "kind-sub", `均耗时 ${seconds(b.elapsedMs, calls)}（按已记录用量调用，含最终取消/超时的已完成调用） · 输入 ${tokens(b.input)} · 输出 ${tokens(b.output)} · 缓存读 ${tokens(b.cacheRead)} · 写 ${tokens(b.cacheWrite)}${Number(b.unknownUsageCalls) > 0 ? ` · 已返回但用量未知 ${Number(b.unknownUsageCalls)} 次` : ""}`));
     const bar = el("div", "kind-bar");
     const fill = el("i");
     fill.style.width = `${Math.round((total / maxTokens) * 100)}%`;
@@ -274,16 +274,16 @@ function render(snapshot) {
   const outcomes = summarizeOutcomes(attemptsRaw || { total: total.calls, byOutcome: { ok: total.calls } });
   $("tile-calls").textContent = tokens(outcomes.total);
   const outcomeBits = outcomeSummaryParts(outcomes, tokens);
-  $("tile-calls-sub").textContent = `${outcomeBits.join(" · ")} · 今日已返回 ${tokens(today?.calls)} 次`;
+  $("tile-calls-sub").textContent = `${outcomeBits.join(" · ")} · 今日已记录用量 ${tokens(today?.calls)} 次`;
   $("tile-tokens").textContent = tokens(total.totalTokens);
-  const unknownPart = Number(total.unknownUsageCalls) > 0 ? ` · 用量未知 ${Number(total.unknownUsageCalls)} 次` : "";
-  $("tile-tokens-sub").textContent = `输入 ${tokens(total.input)} · 输出 ${tokens(total.output)} · 缓存读 ${tokens(total.cacheRead)} · 写 ${tokens(total.cacheWrite)}${unknownPart}`;
+  const unknownPart = Number(total.unknownUsageCalls) > 0 ? ` · 已返回但用量未知 ${Number(total.unknownUsageCalls)} 次` : "";
+  $("tile-tokens-sub").textContent = `已知消耗（含模型完成后取消/超时的调用）：输入 ${tokens(total.input)} · 输出 ${tokens(total.output)} · 缓存读 ${tokens(total.cacheRead)} · 写 ${tokens(total.cacheWrite)}${unknownPart}`;
   const attemptDuration = Number(attemptsRaw?.elapsedMs) > 0 ? attemptsRaw.elapsedMs : total.elapsedMs;
   const attemptCalls = outcomes.total || total.calls;
   $("tile-latency").textContent = seconds(attemptDuration, attemptCalls);
-  $("tile-latency-sub").textContent = `每次尝试（含失败/取消）· 已返回均耗时 ${seconds(total.elapsedMs, total.calls)}`;
+  $("tile-latency-sub").textContent = `每次尝试（含失败/取消）· 已记录调用均耗时 ${seconds(total.elapsedMs, total.calls)}`;
   $("tile-today").textContent = tokens(today?.totalTokens);
-  $("tile-today-sub").textContent = `今日已返回 tokens（${today?.calls ? tokens(today.calls) : 0} 次，缓存读 ${tokens(today?.cacheRead)} / 写 ${tokens(today?.cacheWrite)}）`;
+  $("tile-today-sub").textContent = `今日已记录 tokens（${today?.calls ? tokens(today.calls) : 0} 次已记录调用，缓存读 ${tokens(today?.cacheRead)} / 写 ${tokens(today?.cacheWrite)}）`;
   $("summary").hidden = false;
 
   renderKinds(usage);

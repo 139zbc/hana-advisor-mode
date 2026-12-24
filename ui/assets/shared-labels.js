@@ -22,7 +22,7 @@ export const OUTCOME_LABELS = Object.freeze({
 });
 
 export const DECISION_LABELS = Object.freeze({
-  approved: "已签发通过回执",
+  approved: "审阅通过",
   revision_requested: "已请求修订",
   incomplete: "未确认（覆盖或证据不足）",
   failed: "未确认（审阅失败）",
