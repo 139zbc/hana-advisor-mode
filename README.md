@@ -2,11 +2,11 @@
 
 让 HanaAgent 的主模型在任务的关键节点向另一个模型征求意见。主模型负责调研、执行和交付，顾问根据当前会话的送审材料指出遗漏、方向偏差和交付风险。顾问请求不提供工具。灵感来自 MiniMax Code 的顾问功能。
 
-当前版本为 [0.14.7](https://github.com/139zbc/hana-advisor-mode/releases/tag/v0.14.7)。安装最低要求为 HanaAgent `1.6.69-beta`。建议使用 `1.6.75-beta` 或以上版本，以使用宿主原生审阅通道。
+当前版本为 [0.14.8](https://github.com/139zbc/hana-advisor-mode/releases)。安装最低要求为 HanaAgent `1.6.69-beta`。建议使用 `1.6.75-beta` 或以上版本，以使用宿主原生审阅通道。
 
 ## 安装与启用
 
-1. 从 [GitHub Releases](https://github.com/139zbc/hana-advisor-mode/releases) 下载 `app-hana-advisor-mode-0.14.7.zip`，通过 HanaAgent 的 App 安装入口安装并确认。
+1. 从 [GitHub Releases](https://github.com/139zbc/hana-advisor-mode/releases) 下载 `app-hana-advisor-mode-0.14.8.zip`，通过 HanaAgent 的 App 安装入口安装并确认。
 2. 在需要使用顾问的 Agent 上启用 App，并在安全设置中授予所用功能对应的能力。
 3. 打开「设置 → 顾问模式」，选择顾问供应商、模型和介入方式。支持推理档次的模型还可以选择思考档次。
 
