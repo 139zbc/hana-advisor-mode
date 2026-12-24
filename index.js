@@ -45,7 +45,9 @@ export default defineApp(async (sdk) => {
   /** 在途顾问请求登记/取消在 lib/lifecycle.js（createRequestTracker）；这里保留同名薄别名供各路径调用。 */
   const requestTracker = createRequestTracker();
   const trackRequest = (sessionKey, controller) => requestTracker.track(sessionKey, controller);
+  const trackPendingRequest = (session, controller) => requestTracker.trackPending(session, controller);
   const cancelSessionRequests = (sessionKey, outcome = "steered") => requestTracker.cancelSession(sessionKey, outcome);
+  const cancelPendingRequests = (session, outcome = "steered") => requestTracker.cancelPending(session, outcome);
   const cancelAllRequests = (outcome = "cancelled") => requestTracker.cancelAll(outcome);
   /** 会话事件先以轻量回调解耦：控制层创建早于 uiStatus / runtimeHooks，调用发生在装配完成后。 */
   const sessionEvents = { changed: null, evict: null };
@@ -128,6 +130,7 @@ export default defineApp(async (sdk) => {
   // 会话配置/关闭变化：取消在途请求、清理待发建议与等待状态。
   sessionEvents.changed = (record) => {
     cancelSessionRequests(record.key, "cancelled");
+    cancelPendingRequests({ sessionId: record.id, sessionPath: record.sessionPath }, "cancelled");
     const st = state.for(record.key);
     st.pendingAdvice = null;
     st.pendingNotice = null;
@@ -182,7 +185,7 @@ export default defineApp(async (sdk) => {
   // 同步审阅路径（lib/sync-review.js）：同步定期/交付钩子、换轮归零与原生回调包装。
   const syncReview = createSyncReview({
     ...configDeps, ...stateDeps, ...obsDeps,
-    reconcileAdvisorTool, trackRequest, cancelSessionRequests,
+    reconcileAdvisorTool, trackRequest, cancelSessionRequests, cancelPendingRequests,
     runAdvisor, buildAdvisorInput,
     beginWaitingStatus, setInputStatus, refreshToggle,
     APP_ID, DELIVERY_FOCUS, EARLY_DELIVERY_MAX_ROUNDS, ENTRY_TEXT_MAX,
@@ -198,7 +201,7 @@ export default defineApp(async (sdk) => {
   // 工具定义在 lib/advisor-tools.js（advisor 按需咨询工具 + advisor_image_probe 诊断工具）。
   const advisorTools = createAdvisorTools({
     sdk, rpcMeter, config, control, state, warn, debug, info, applyToolWanted, validateConfig, keyFor,
-    readConfirmedConfig, rejectSubagentCall, trackRequest, runAdvisor, buildAdvisorInput, rememberAdvice,
+    readConfirmedConfig, rejectSubagentCall, trackRequest, trackPendingRequest, runAdvisor, buildAdvisorInput, rememberAdvice,
     structuredResult, recordAdvisorCall, recordPolicySkip,
   });
 
